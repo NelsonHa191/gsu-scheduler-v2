@@ -4,7 +4,7 @@ import { exportToICal } from '../utils/exportIcal';
 import { copyShareLink } from '../utils/shareLink';
 import { useTheme } from '../hooks/useTheme';
 
-export default function Navbar({ schedule, semesterHook }) {
+export default function Navbar({ schedule, semesterHook, events = [] }) {
   const { isDark, toggle } = useTheme();
   const [copied, setCopied] = useState(false);
   const [dropdownOpen, setDropdownOpen] = useState(false);
@@ -32,7 +32,7 @@ export default function Navbar({ schedule, semesterHook }) {
 
   const handleExport = () => {
     if (!schedule.selected.length) return;
-    exportToICal(schedule.selected, activeSemester?.label ?? 'Schedule');
+    exportToICal(schedule.selected, events, activeSemester?.label ?? 'Schedule');
   };
 
   // Semester switch — confirm if schedule has courses
@@ -88,7 +88,7 @@ export default function Navbar({ schedule, semesterHook }) {
             </svg>
           </div>
           <div className="flex flex-col leading-none gap-0.5">
-            <span className="font-display font-bold tracking-tight" style={{ color: 'var(--text)', fontSize: 15 }}>
+            <span className="font-bold tracking-tight" style={{ color: 'var(--text)', fontSize: 15 }}>
               gsuscheduler.io
             </span>
             <span className="text-xs" style={{ color: 'var(--text-faint)' }}>
@@ -194,7 +194,7 @@ export default function Navbar({ schedule, semesterHook }) {
             className="flex items-center gap-2 px-4 py-1.5 rounded-full border"
             style={{ borderColor: 'var(--border)', color: 'var(--text-muted)' }}
           >
-            <span style={{ color: 'var(--primary)', fontFamily: 'JetBrains Mono, monospace', fontSize: 13, fontWeight: 600 }}>
+            <span style={{ color: 'var(--primary)', fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace', fontSize: 13, fontWeight: 600 }}>
               {schedule.totalCredits}
             </span>
             <span style={{ fontSize: 13 }}>credit{schedule.totalCredits !== 1 ? 's' : ''}</span>
@@ -202,15 +202,12 @@ export default function Navbar({ schedule, semesterHook }) {
             <span style={{ fontSize: 13 }}>{schedule.selected.length} course{schedule.selected.length !== 1 ? 's' : ''}</span>
           </div>
 
-          {schedule.conflicts.size > 0 && (
-            <div
-              className="flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-semibold"
-              style={{ background: '#ef444418', color: '#ef4444', border: '1px solid #ef444430' }}
-            >
+          {schedule.conflictCount > 0 && (
+            <div className="nav-conflict" title="See the conflict list above the calendar">
               <svg className="w-3.5 h-3.5" fill="currentColor" viewBox="0 0 20 20">
                 <path fillRule="evenodd" d="M8.257 3.099c.765-1.36 2.722-1.36 3.486 0l5.58 9.92c.75 1.334-.213 2.98-1.742 2.98H4.42c-1.53 0-2.493-1.646-1.743-2.98l5.58-9.92zM11 13a1 1 0 11-2 0 1 1 0 012 0zm-1-8a1 1 0 00-1 1v3a1 1 0 002 0V6a1 1 0 00-1-1z" clipRule="evenodd" />
               </svg>
-              {Math.max(1, Math.floor(schedule.conflicts.size / 2))} conflict{schedule.conflicts.size > 2 ? 's' : ''}
+              {schedule.conflictCount} conflict{schedule.conflictCount !== 1 ? 's' : ''}
             </div>
           )}
         </div>

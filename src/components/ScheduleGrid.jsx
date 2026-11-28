@@ -1,590 +1,620 @@
 // src/components/ScheduleGrid.jsx
-import { useMemo, useEffect, useRef, useState, useCallback } from 'react';
-import { getCourseColor } from '../utils/colors';
-import { timeToMinutes } from '../utils/conflicts';
+// Weekly calendar. Classes are fixed; personal events can be
+//   • dragged (any day, 15-min snap)   • resized from the top or bottom edge
+//   • created by dragging on empty grid • copied/pasted with ⌘/Ctrl+C / ⌘/Ctrl+V
+//   • nudged with arrow keys, deleted with Delete/Backspace (with undo)
+// Async / no-set-time classes sit in an "All day" row at the top (Teams-style).
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { DAYS, DAY_SHORT, SNAP, clamp, fmtHour, fmtRange, fmtDuration } from '../utils/time';
+import { courseMeetings, eventMeeting, collisionsFor } from '../utils/conflicts';
+import { layoutDay, gridBounds, visibleDays, dragResult, createRange, nextDay } from '../utils/layout';
+import { getCourseColor, MODE_LABELS } from '../utils/colors';
+import { EVENT_COLORS } from '../hooks/useEvents';
+import { useToast, WarnIcon } from './Toast';
+import { CoursePopover, EventPopover, MOD } from './calendar/Popovers';
 
-const DAYS        = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday'];
-const DAY_SHORT   = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri'];
-const START_HOUR  = 7;
-const END_HOUR    = 21;
-const PX_PER_MIN  = 1.4;
-const GRID_HEIGHT = (END_HOUR - START_HOUR) * 60 * PX_PER_MIN;
-const HOUR_HEIGHT = 60 * PX_PER_MIN;
-const SNAP_MINS   = 15;
-const HOURS       = Array.from({ length: END_HOUR - START_HOUR + 1 }, (_, i) => START_HOUR + i);
+const PX = 1.2;            // pixels per minute (72px per hour)
+const GUTTER = 56;         // time-label column width
+const DRAG_THRESHOLD = 4;  // px before a press becomes a drag
 
-const PICKER_COLORS = [
-  '#3b82f6','#6366f1','#8b5cf6','#a855f7',
-  '#ec4899','#ef4444','#f97316','#f59e0b',
-  '#eab308','#84cc16','#22c55e','#10b981',
-  '#14b8a6','#06b6d4','#0ea5e9','#64748b',
-];
+const sameSlot = (a, b) => a && b && a.day === b.day && a.start === b.start && a.end === b.end;
+const uniq = (arr) => [...new Set(arr)];
 
-// ─── Time helpers ─────────────────────────────────────────────────
-function formatHour(h) {
-  return `${h % 12 || 12} ${h >= 12 ? 'PM' : 'AM'}`;
-}
-function formatTime12(t) {
-  if (!t || t === 'TBA') return 'TBA';
-  const [h, m] = t.split(':').map(Number);
-  return `${h % 12 || 12}:${String(m).padStart(2, '0')} ${h >= 12 ? 'PM' : 'AM'}`;
-}
-function topFromTime(t) {
-  const mins = timeToMinutes(t);
-  return mins === null ? null : (mins - START_HOUR * 60) * PX_PER_MIN;
-}
-function heightFromDuration(s, e) {
-  const sm = timeToMinutes(s), em = timeToMinutes(e);
-  return sm === null || em === null ? 0 : Math.max((em - sm) * PX_PER_MIN, 20);
-}
-function minsToTimeStr(totalMins) {
-  const clamped = Math.max(START_HOUR * 60, Math.min(END_HOUR * 60 - SNAP_MINS, totalMins));
-  return `${Math.floor(clamped / 60)}:${String(clamped % 60).padStart(2, '0')}`;
-}
-function snap(mins) {
-  return Math.round(mins / SNAP_MINS) * SNAP_MINS;
-}
+export default function ScheduleGrid({
+  courses, events, eventsHook, conflicts,
+  colorOverrides = {}, onSetColor, onResetColor, onRemoveCourse,
+}) {
+  const toast = useToast();
+  const scrollRef = useRef(null);
+  const headRef = useRef(null);
+  const colRefs = useRef({});
+  const dragRef = useRef(null);
+  const clipboardRef = useRef(null);
+  const hoverRef = useRef(null);
 
-// ─── Layout (overlap columns) ────────────────────────────────────
-function layoutDay(events) {
-  if (!events.length) return [];
-  const sorted = [...events].sort(
-    (a, b) => (timeToMinutes(a.startingTime) || 0) - (timeToMinutes(b.startingTime) || 0)
-  );
-  const placed = [], columns = [];
-  for (const ev of sorted) {
-    const start = timeToMinutes(ev.startingTime) || 0;
-    const end   = timeToMinutes(ev.endingTime)   || 0;
-    let col = 0;
-    while (placed.find(
-      (p) => p.col === col &&
-        (timeToMinutes(p.startingTime) || 0) < end &&
-        (timeToMinutes(p.endingTime)   || 0) > start
-    )) col++;
-    placed.push({ ...ev, col });
-    if (!columns[col]) columns[col] = [];
-    columns[col].push(ev);
-  }
-  return placed.map((ev) => ({ ...ev, totalCols: columns.length }));
-}
+  const [drag, setDrag] = useState(null);
+  const [selectedId, setSelectedId] = useState(null);
+  const [popover, setPopover] = useState(null);   // { type:'event', id, focus } | { type:'course', key }
+  const [hoverDay, setHoverDay] = useState(null);
+  const [hasClipboard, setHasClipboard] = useState(false);
 
-// ─── Color Picker Popover ─────────────────────────────────────────
-function ColorPicker({ course, currentColor, onSetColor, onResetColor, onClose }) {
-  const ref = useRef(null);
+  // ── Derived meetings / geometry ───────────────────────────────
+  const courseMs = useMemo(() => courses.flatMap(courseMeetings), [courses]);
+  const eventMs = useMemo(() => events.map(eventMeeting), [events]);
+  const allMs = useMemo(() => [...courseMs, ...eventMs], [courseMs, eventMs]);
+  const courseById = useMemo(() => new Map(courses.map((c) => [c.id, c])), [courses]);
+  const eventById = useMemo(() => new Map(events.map((e) => [e.id, e])), [events]);
+
+  const asyncCourses = courses.filter((c) => c.meets === 'async');
+  const tbaCourses = courses.filter((c) => c.meets === 'tba');
+
+  const days = visibleDays([...allMs.map((m) => m.day), ...tbaCourses.flatMap((c) => c.days)]);
+  const { startHour, endHour } = gridBounds(allMs);
+  const MIN = startHour * 60, MAX = endHour * 60;
+  const gridHeight = (MAX - MIN) * PX;
+  const hours = Array.from({ length: endHour - startHour + 1 }, (_, i) => startHour + i);
+
+  const colorOf = (course) => colorOverrides[course.id] || getCourseColor(course.subject).bg;
+
+  // Scroll to 8 AM once on mount
   useEffect(() => {
-    const handler = (e) => { if (ref.current && !ref.current.contains(e.target)) onClose(); };
-    const t = setTimeout(() => document.addEventListener('mousedown', handler), 50);
-    return () => { clearTimeout(t); document.removeEventListener('mousedown', handler); };
-  }, [onClose]);
+    if (scrollRef.current) scrollRef.current.scrollTop = Math.max(0, (8 * 60 - MIN) * PX - 8);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
-  return (
-    <div
-      ref={ref}
-      className="absolute z-50 rounded-2xl border p-3 slide-up"
-      style={{
-        background: 'var(--bg-card)', borderColor: 'var(--border)',
-        boxShadow: '0 8px 24px rgba(0,0,0,0.18)', width: 188,
-        top: 0, left: 'calc(100% + 6px)',
-      }}
-      onClick={(e) => e.stopPropagation()}
-    >
-      <div className="flex items-center justify-between mb-2.5">
-        <p className="text-xs font-semibold" style={{ color: 'var(--text)' }}>Block color</p>
-        <button onClick={onClose} className="w-5 h-5 rounded-md flex items-center justify-center"
-          style={{ color: 'var(--text-faint)' }}
-          onMouseEnter={(e) => e.currentTarget.style.background = 'var(--bg-hover)'}
-          onMouseLeave={(e) => e.currentTarget.style.background = 'transparent'}
-        >
-          <svg className="w-3 h-3" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2.5}>
-            <path strokeLinecap="round" strokeLinejoin="round" d="M6 18L18 6M6 6l12 12" />
-          </svg>
-        </button>
-      </div>
+  // ── Pointer → (day, minutes) ──────────────────────────────────
+  const locate = (clientX, clientY) => {
+    const cols = days.map((d) => [d, colRefs.current[d]]).filter(([, el]) => el);
+    if (!cols.length) return null;
+    let hit = null;
+    for (const [d, el] of cols) {
+      const r = el.getBoundingClientRect();
+      if (clientX >= r.left && clientX < r.right) { hit = [d, r]; break; }
+    }
+    if (!hit) {
+      const firstR = cols[0][1].getBoundingClientRect();
+      hit = clientX < firstR.left ? [cols[0][0], firstR] : [cols.at(-1)[0], cols.at(-1)[1].getBoundingClientRect()];
+    }
+    return { day: hit[0], mins: (clientY - hit[1].top) / PX + MIN };
+  };
 
-      <div className="grid grid-cols-8 gap-1 mb-2.5">
-        {PICKER_COLORS.map((hex) => (
-          <button key={hex} onClick={() => { onSetColor(course.id, hex); onClose(); }}
-            className="w-5 h-5 rounded-md transition-transform hover:scale-110"
-            style={{
-              background: hex,
-              outline: currentColor === hex ? `2px solid ${hex}` : 'none',
-              outlineOffset: 2,
-              transform: currentColor === hex ? 'scale(1.15)' : undefined,
-            }}
-          />
-        ))}
-      </div>
+  // ── Conflict feedback ─────────────────────────────────────────
+  const othersFor = (ownerId) => allMs.filter((m) => m.ownerId !== ownerId);
 
-      <div className="flex items-center gap-1.5 px-2 py-1.5 rounded-lg border mb-2"
-        style={{ borderColor: 'var(--border)', background: 'var(--bg-input)' }}>
-        <div className="w-4 h-4 rounded shrink-0" style={{ background: currentColor || '#888' }} />
-        <input
-          type="text" defaultValue={currentColor || ''} placeholder="#3b82f6"
-          maxLength={7} className="flex-1 bg-transparent outline-none text-xs font-mono"
-          style={{ color: 'var(--text)' }}
-          onChange={(e) => { if (/^#[0-9a-fA-F]{6}$/.test(e.target.value)) onSetColor(course.id, e.target.value); }}
-        />
-      </div>
+  const warnIfConflict = (candidate, title, before = null) => {
+    const hits = collisionsFor(candidate, othersFor(candidate.ownerId));
+    const prevKeys = new Set(before ? collisionsFor(before, othersFor(before.ownerId)).map((m) => m.key) : []);
+    const fresh = hits.filter((m) => !prevKeys.has(m.key));
+    if (!fresh.length) return false;
+    const start = Math.max(candidate.start, ...fresh.map((m) => m.start));
+    const end = Math.min(candidate.end, ...fresh.map((m) => m.end));
+    toast({
+      tone: 'error',
+      message: `“${title}” overlaps ${uniq(fresh.map((m) => m.label)).join(', ')}`,
+      detail: `${candidate.day} · ${fmtRange(start, end)} (${fmtDuration(end - start)})`,
+      duration: 5000,
+    });
+    return true;
+  };
 
-      <button onClick={() => { onResetColor(course.id); onClose(); }}
-        className="w-full py-1.5 rounded-lg text-xs font-medium border transition-colors"
-        style={{ borderColor: 'var(--border)', color: 'var(--text-muted)' }}
-        onMouseEnter={(e) => e.currentTarget.style.background = 'var(--bg-hover)'}
-        onMouseLeave={(e) => e.currentTarget.style.background = 'transparent'}
-      >
-        Reset to default
-      </button>
-    </div>
-  );
-}
+  const applyChange = (id, patch) => {
+    const ev = eventById.get(id);
+    if (!ev) return;
+    const next = { ...ev, ...patch };
+    if (sameSlot(ev, next) && next.title === ev.title && next.color === ev.color) return;
+    eventsHook.updateEvent(id, patch);
+    if (!sameSlot(ev, next)) warnIfConflict(eventMeeting(next), next.title, eventMeeting(ev));
+  };
 
-// ─── Course Block (non-draggable, has color picker) ───────────────
-function CourseBlock({ course, col, totalCols, hasConflict, onRemove, colorOverride, onSetColor, onResetColor }) {
-  const [hovered, setHovered]       = useState(false);
-  const [pickerOpen, setPickerOpen] = useState(false);
+  const deleteEvent = (id) => {
+    const ev = eventById.get(id);
+    if (!ev) return;
+    eventsHook.removeEvent(id);
+    setSelectedId(null); setPopover(null);
+    toast({ message: `Deleted “${ev.title}”`, action: { label: 'Undo', onClick: () => eventsHook.restoreEvent(ev) }, duration: 6000 });
+  };
 
-  const defaultColor = getCourseColor(course.subject);
-  const bgColor = hasConflict ? '#ef4444' : (colorOverride || defaultColor.bg);
-
-  const top    = topFromTime(course.startingTime);
-  const height = heightFromDuration(course.startingTime, course.endingTime);
-  if (top === null || height === 0) return null;
-
-  const widthPct = 100 / totalCols;
-  const isShort  = height < 40;
-
-  return (
-    <div
-      className="absolute rounded-lg overflow-visible cursor-pointer transition-all duration-100 group"
-      style={{
-        top, height,
-        left: `calc(${col * widthPct}% + 2px)`,
-        width: `calc(${widthPct}% - 4px)`,
-        background: bgColor,
-        opacity: hovered ? 1 : 0.9,
-        zIndex: pickerOpen ? 30 : hovered ? 10 : 1,
-        boxShadow: pickerOpen
-          ? `0 0 0 2px white, 0 0 0 4px ${bgColor}, 0 8px 20px rgba(0,0,0,0.2)`
-          : hovered ? '0 4px 12px rgba(0,0,0,0.2)' : '0 1px 3px rgba(0,0,0,0.15)',
-      }}
-      onClick={(e) => { e.stopPropagation(); setPickerOpen((o) => !o); }}
-      onMouseEnter={() => setHovered(true)}
-      onMouseLeave={() => setHovered(false)}
-      title={`${course.code} — ${course.title}\n${formatTime12(course.startingTime)}–${formatTime12(course.endingTime)}\n${course.building || ''} ${course.room || ''}`}
-    >
-      {/* Remove ×  */}
-      <button
-        className="absolute top-1 right-1 w-4 h-4 rounded-full bg-white/20 opacity-0 group-hover:opacity-100 flex items-center justify-center transition-opacity z-20"
-        onClick={(e) => { e.stopPropagation(); if (onRemove) onRemove(course.id); }}
-      >
-        <svg className="w-2.5 h-2.5 text-white" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={3}>
-          <path strokeLinecap="round" strokeLinejoin="round" d="M6 18L18 6M6 6l12 12" />
-        </svg>
-      </button>
-
-      {/* Paint icon hint */}
-      {!isShort && (
-        <div className="absolute bottom-1 right-1 w-4 h-4 opacity-0 group-hover:opacity-60 flex items-center justify-center transition-opacity">
-          <svg className="w-3 h-3 text-white" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
-            <path strokeLinecap="round" strokeLinejoin="round" d="M7 21a4 4 0 01-4-4V5a2 2 0 012-2h4a2 2 0 012 2v12a4 4 0 01-4 4zm0 0h12a2 2 0 002-2v-4a2 2 0 00-2-2h-2.343M11 7.343l1.657-1.657a2 2 0 012.828 0l2.829 2.829a2 2 0 010 2.828l-8.486 8.485M7 17h.01" />
-          </svg>
-        </div>
-      )}
-
-      <div className="p-1.5 h-full flex flex-col justify-start overflow-hidden">
-        <p className="text-white font-bold leading-tight truncate" style={{ fontSize: isShort ? 9 : 10 }}>
-          {course.code}
-        </p>
-        {!isShort && (
-          <>
-            <p className="text-white/80 leading-tight truncate" style={{ fontSize: 9, marginTop: 1 }}>{course.title}</p>
-            {height > 55 && (
-              <p className="text-white/60 leading-tight truncate mt-auto" style={{ fontSize: 9 }}>
-                {formatTime12(course.startingTime)}
-              </p>
-            )}
-          </>
-        )}
-      </div>
-
-      {pickerOpen && (
-        <ColorPicker
-          course={course}
-          currentColor={colorOverride || defaultColor.bg}
-          onSetColor={onSetColor}
-          onResetColor={onResetColor}
-          onClose={() => setPickerOpen(false)}
-        />
-      )}
-    </div>
-  );
-}
-
-// ─── Event Block (draggable + resizable) ─────────────────────────
-function EventBlock({ event, col, totalCols, onRemove, onDragStart, onResizeStart, isDragging, previewStart, previewEnd }) {
-  const displayStart = isDragging && previewStart ? previewStart : event.startingTime;
-  const displayEnd   = isDragging && previewEnd   ? previewEnd   : event.endingTime;
-
-  const top    = topFromTime(displayStart);
-  const height = heightFromDuration(displayStart, displayEnd);
-  if (top === null || height === 0) return null;
-
-  const widthPct = 100 / totalCols;
-  const isShort  = height < 36;
-  const bgColor  = event.color || '#3b82f6';
-
-  return (
-    <div
-      className="absolute rounded-lg overflow-visible group"
-      style={{
-        top, height,
-        left: `calc(${col * widthPct}% + 2px)`,
-        width: `calc(${widthPct}% - 4px)`,
-        background: bgColor,
-        opacity: isDragging ? 0.85 : 0.92,
-        zIndex: isDragging ? 40 : 2,
-        cursor: isDragging ? 'grabbing' : 'grab',
-        boxShadow: isDragging
-          ? '0 8px 24px rgba(0,0,0,0.25)'
-          : '0 1px 3px rgba(0,0,0,0.15)',
-        transition: isDragging ? 'none' : 'box-shadow 0.1s, opacity 0.1s',
-        userSelect: 'none',
-      }}
-      onMouseDown={(e) => {
-        // Bottom 10px = resize handle, rest = move
-        const rect  = e.currentTarget.getBoundingClientRect();
-        const fromBottom = rect.bottom - e.clientY;
-        if (fromBottom <= 10) {
-          e.stopPropagation();
-          onResizeStart(event, e);
-        } else {
-          e.stopPropagation();
-          onDragStart(event, e);
-        }
-      }}
-      title={`${event.title}\n${formatTime12(event.startingTime)}–${formatTime12(event.endingTime)}\nDrag to move • Drag bottom edge to resize`}
-    >
-      {/* Remove × */}
-      <button
-        className="absolute top-1 right-1 w-4 h-4 rounded-full bg-white/20 opacity-0 group-hover:opacity-100 flex items-center justify-center z-20 transition-opacity"
-        onMouseDown={(e) => e.stopPropagation()}
-        onClick={(e) => { e.stopPropagation(); onRemove(event.id); }}
-      >
-        <svg className="w-2.5 h-2.5 text-white" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={3}>
-          <path strokeLinecap="round" strokeLinejoin="round" d="M6 18L18 6M6 6l12 12" />
-        </svg>
-      </button>
-
-      {/* Text */}
-      <div className="p-1.5 h-full flex flex-col justify-start overflow-hidden pointer-events-none">
-        <p className="text-white font-bold leading-tight truncate" style={{ fontSize: isShort ? 9 : 10 }}>
-          {event.title}
-        </p>
-        {!isShort && height > 40 && (
-          <p className="text-white/70 leading-tight truncate mt-auto" style={{ fontSize: 9 }}>
-            {formatTime12(displayStart)}–{formatTime12(displayEnd)}
-          </p>
-        )}
-      </div>
-
-      {/* Resize handle — bottom strip */}
-      <div
-        className="absolute bottom-0 left-0 right-0 flex items-center justify-center opacity-0 group-hover:opacity-100 transition-opacity"
-        style={{ height: 10, cursor: 'ns-resize' }}
-        onMouseDown={(e) => { e.stopPropagation(); onResizeStart(event, e); }}
-      >
-        <div className="w-6 h-0.5 rounded-full bg-white/60" />
-      </div>
-    </div>
-  );
-}
-
-// ─── Now Line ─────────────────────────────────────────────────────
-function NowLine() {
-  const [top, setTop] = useState(null);
-  useEffect(() => {
-    const update = () => {
-      const now  = new Date();
-      const mins = now.getHours() * 60 + now.getMinutes();
-      const t    = (mins - START_HOUR * 60) * PX_PER_MIN;
-      setTop(t >= 0 && t <= GRID_HEIGHT ? t : null);
+  // ── Drag / resize / create ────────────────────────────────────
+  const beginEventDrag = (e, ev, mode) => {
+    if (e.button !== 0) return;
+    e.preventDefault(); e.stopPropagation();
+    const loc = locate(e.clientX, e.clientY);
+    const d = {
+      kind: 'event', id: ev.id, mode,
+      orig: { day: ev.day, start: ev.start, end: ev.end },
+      grabOffset: loc ? loc.mins - ev.start : 0,
+      startX: e.clientX, startY: e.clientY, lastX: e.clientX, lastY: e.clientY,
+      moved: false, preview: { day: ev.day, start: ev.start, end: ev.end },
     };
-    update();
-    const id = setInterval(update, 30_000);
-    return () => clearInterval(id);
-  }, []);
+    dragRef.current = d; setDrag(d);
+    setSelectedId(ev.id);
+    if (popover?.id !== ev.id) setPopover(null);
+  };
 
-  if (top === null) return null;
-  return (
-    <div className="absolute left-0 right-0 z-20 flex items-center pointer-events-none" style={{ top }}>
-      <div className="w-2 h-2 rounded-full bg-red-500 -ml-1 shrink-0" />
-      <div className="flex-1 h-px bg-red-500 opacity-80" />
-    </div>
-  );
-}
-
-// ─── Snap tooltip shown during drag ──────────────────────────────
-function DragTooltip({ previewStart, previewEnd }) {
-  if (!previewStart || !previewEnd) return null;
-  return (
-    <div
-      className="fixed bottom-6 left-1/2 -translate-x-1/2 px-3 py-1.5 rounded-full text-xs font-semibold z-[100] pointer-events-none fade-in"
-      style={{ background: 'var(--text)', color: 'var(--bg)', boxShadow: '0 4px 12px rgba(0,0,0,0.2)' }}
-    >
-      {formatTime12(previewStart)} – {formatTime12(previewEnd)}
-    </div>
-  );
-}
-
-// ─── Main Grid ────────────────────────────────────────────────────
-export default function ScheduleGrid({ schedule, events = [], eventsHook }) {
-  const scrollRef  = useRef(null);
-  const colRefs    = useRef(DAYS.map(() => null));
-  const dragRef    = useRef(null); // raw drag state (no re-render)
-  const today      = new Date().getDay();
-
-  const [dragState, setDragState] = useState(null);
-  // dragState = { eventId, type:'move'|'resize', previewStart, previewEnd }
-
-  // Scroll to 8am on mount
-  useEffect(() => {
-    if (scrollRef.current) scrollRef.current.scrollTop = HOUR_HEIGHT * (8 - START_HOUR) - 20;
-  }, []);
-
-  // ── Coordinate math ──────────────────────────────────────────
-  const clientYToMins = useCallback((clientY, dayIndex) => {
-    const colEl = colRefs.current[dayIndex];
-    if (!colEl) return null;
-    const rect = colEl.getBoundingClientRect();
-    const scrollTop = scrollRef.current?.scrollTop ?? 0;
-    const pixelY = clientY - rect.top + scrollTop;
-    return pixelY / PX_PER_MIN + START_HOUR * 60;
-  }, []);
-
-  // ── Drag start (move) ─────────────────────────────────────────
-  const handleDragStart = useCallback((event, e) => {
+  const beginCreate = (e, day) => {
+    if (e.button !== 0 || e.pointerType === 'touch' || e.target !== e.currentTarget) return;
     e.preventDefault();
-    const dayIndex = DAYS.indexOf(event.days[0]);
-    dragRef.current = {
-      type: 'move',
-      event,
-      dayIndex,
-      startClientY: e.clientY,
-      origStartMins: timeToMinutes(event.startingTime),
-      origEndMins:   timeToMinutes(event.endingTime),
-      duration: timeToMinutes(event.endingTime) - timeToMinutes(event.startingTime),
+    const loc = locate(e.clientX, e.clientY);
+    if (!loc) return;
+    const d = {
+      kind: 'create', day, anchor: loc.mins,
+      startX: e.clientX, startY: e.clientY, lastX: e.clientX, lastY: e.clientY,
+      moved: false, preview: { day, ...createRange(loc.mins, loc.mins, MIN, MAX) },
     };
-    setDragState({ eventId: event.id, type: 'move', previewStart: event.startingTime, previewEnd: event.endingTime });
-  }, []);
+    dragRef.current = d; setDrag(d);
+    setSelectedId(null); setPopover(null);
+  };
 
-  // ── Resize start ──────────────────────────────────────────────
-  const handleResizeStart = useCallback((event, e) => {
-    e.preventDefault();
-    const dayIndex = DAYS.indexOf(event.days[0]);
-    dragRef.current = {
-      type: 'resize',
-      event,
-      dayIndex,
-      startClientY: e.clientY,
-      origEndMins: timeToMinutes(event.endingTime),
-      minEndMins:  (timeToMinutes(event.startingTime) || 0) + SNAP_MINS,
-    };
-    setDragState({ eventId: event.id, type: 'resize', previewStart: event.startingTime, previewEnd: event.endingTime });
-  }, []);
-
-  // ── Mouse move ────────────────────────────────────────────────
-  const handleMouseMove = useCallback((e) => {
+  const updateFromPointer = (x, y) => {
     const d = dragRef.current;
     if (!d) return;
+    d.lastX = x; d.lastY = y;
+    if (!d.moved && Math.hypot(x - d.startX, y - d.startY) < DRAG_THRESHOLD) return;
+    d.moved = true;
+    const loc = locate(x, y);
+    if (!loc) return;
+    const preview = d.kind === 'create'
+      ? { day: d.day, ...createRange(d.anchor, loc.mins, MIN, MAX) }
+      : dragResult({
+          mode: d.mode, orig: d.orig, pointerMins: loc.mins, grabOffset: d.grabOffset,
+          targetDay: d.mode === 'move' ? loc.day : null, min: MIN, max: MAX,
+        });
+    if (sameSlot(preview, d.preview) && d.rendered) return;
+    d.preview = preview; d.rendered = true;
+    setDrag({ ...d });
+  };
 
-    const deltaPx   = e.clientY - d.startClientY;
-    const deltaMins = deltaPx / PX_PER_MIN;
-
-    if (d.type === 'move') {
-      const newStartMins = snap(d.origStartMins + deltaMins);
-      const newEndMins   = newStartMins + d.duration;
-      // Clamp within grid
-      const clampedStart = Math.max(START_HOUR * 60, Math.min(END_HOUR * 60 - d.duration, newStartMins));
-      const clampedEnd   = clampedStart + d.duration;
-      setDragState((prev) => ({
-        ...prev,
-        previewStart: minsToTimeStr(clampedStart),
-        previewEnd:   minsToTimeStr(clampedEnd),
-      }));
-    } else {
-      const newEndMins = snap(d.origEndMins + deltaMins);
-      const clamped    = Math.max(d.minEndMins, Math.min(END_HOUR * 60, newEndMins));
-      setDragState((prev) => ({
-        ...prev,
-        previewStart: d.event.startingTime,
-        previewEnd:   minsToTimeStr(clamped),
-      }));
+  const finishDrag = () => {
+    const d = dragRef.current;
+    dragRef.current = null; setDrag(null);
+    if (!d) return;
+    if (d.kind === 'event') {
+      if (!d.moved) { setPopover((p) => (p?.id === d.id ? p : { type: 'event', id: d.id })); return; }
+      applyChange(d.id, d.preview);
+      return;
     }
+    if (!d.moved) return; // plain click on empty grid → just deselects
+    const ev = { title: 'New event', type: 'other', color: EVENT_COLORS[0].value, ...d.preview };
+    const [id] = eventsHook.addEvents([ev]);
+    setSelectedId(id);
+    setPopover({ type: 'event', id, focus: true });
+    warnIfConflict({ ...eventMeeting({ ...ev, id }) }, ev.title);
+  };
+
+  const cancelDrag = () => { dragRef.current = null; setDrag(null); };
+
+  // Latest handlers for the window listeners below
+  const handlers = useRef({});
+  handlers.current = { updateFromPointer, finishDrag, cancelDrag };
+
+  const dragging = !!drag;
+  useEffect(() => {
+    if (!dragging) return;
+    const onMove = (e) => handlers.current.updateFromPointer(e.clientX, e.clientY);
+    const onUp = () => handlers.current.finishDrag();
+    const onCancel = () => handlers.current.cancelDrag();
+    const onKey = (e) => {
+      if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); handlers.current.cancelDrag(); }
+    };
+    // Auto-scroll when dragging near the top/bottom edge
+    let raf;
+    const tick = () => {
+      const d = dragRef.current, sc = scrollRef.current;
+      if (d?.moved && sc) {
+        const r = sc.getBoundingClientRect();
+        const top = Math.max(r.top, headRef.current?.getBoundingClientRect().bottom ?? r.top);
+        const edge = 36;
+        let dy = 0;
+        if (d.lastY < top + edge) dy = -Math.min(18, Math.ceil((top + edge - d.lastY) / 3));
+        else if (d.lastY > r.bottom - edge) dy = Math.min(18, Math.ceil((d.lastY - (r.bottom - edge)) / 3));
+        if (dy) {
+          const before = sc.scrollTop;
+          sc.scrollTop += dy;
+          if (sc.scrollTop !== before) handlers.current.updateFromPointer(d.lastX, d.lastY);
+        }
+      }
+      raf = requestAnimationFrame(tick);
+    };
+    raf = requestAnimationFrame(tick);
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointercancel', onCancel);
+    window.addEventListener('keydown', onKey, true);
+    window.addEventListener('blur', onCancel);
+    return () => {
+      cancelAnimationFrame(raf);
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', onCancel);
+      window.removeEventListener('keydown', onKey, true);
+      window.removeEventListener('blur', onCancel);
+    };
+  }, [dragging]);
+
+  // ── Keyboard: copy / paste / delete / nudge ───────────────────
+  const onKeyDown = (e) => {
+    if (dragRef.current) return;
+    if (e.target.closest?.('input, textarea, select, [contenteditable="true"]')) return;
+    const mod = e.metaKey || e.ctrlKey;
+    const key = e.key.toLowerCase();
+    const sel = selectedId && eventById.get(selectedId);
+
+    if (key === 'escape') {
+      if (popover) setPopover(null); else setSelectedId(null);
+      return;
+    }
+    if (mod && key === 'c' && sel) {
+      if (window.getSelection()?.toString()) return; // let normal text copy through
+      e.preventDefault();
+      clipboardRef.current = { ...sel };
+      setHasClipboard(true);
+      toast({ message: `Copied “${sel.title}”`, detail: `Hover over a day and press ${MOD}+V to paste` });
+      return;
+    }
+    if (mod && key === 'v' && clipboardRef.current) {
+      e.preventDefault();
+      const clip = clipboardRef.current;
+      const day = hoverRef.current?.day || nextDay(clip.day, days);
+      const { id: _old, ...rest } = clip;
+      const ev = { ...rest, day };
+      const [id] = eventsHook.addEvents([ev]);
+      clipboardRef.current = { ...clip, day };   // next paste without hover goes to the following day
+      setSelectedId(id); setPopover(null);
+      if (!warnIfConflict(eventMeeting({ ...ev, id }), ev.title)) {
+        toast({ tone: 'success', message: `Pasted “${ev.title}” to ${day}`, detail: fmtRange(ev.start, ev.end) });
+      }
+      return;
+    }
+    if (!sel || mod) return;
+    if (key === 'delete' || key === 'backspace') { e.preventDefault(); deleteEvent(sel.id); return; }
+    if (key === 'arrowup' || key === 'arrowdown') {
+      e.preventDefault();
+      const dur = sel.end - sel.start;
+      const start = clamp(sel.start + (key === 'arrowup' ? -SNAP : SNAP), MIN, MAX - dur);
+      applyChange(sel.id, { start, end: start + dur });
+      return;
+    }
+    if (key === 'arrowleft' || key === 'arrowright') {
+      e.preventDefault();
+      const i = days.indexOf(sel.day) + (key === 'arrowleft' ? -1 : 1);
+      if (i >= 0 && i < days.length) applyChange(sel.id, { day: days[i] });
+    }
+  };
+  const keyRef = useRef(onKeyDown);
+  keyRef.current = onKeyDown;
+  useEffect(() => {
+    const h = (e) => keyRef.current(e);
+    window.addEventListener('keydown', h);
+    return () => window.removeEventListener('keydown', h);
   }, []);
 
-  // ── Mouse up — commit ─────────────────────────────────────────
-  const handleMouseUp = useCallback(() => {
-    const d = dragRef.current;
-    if (!d || !dragState) { dragRef.current = null; setDragState(null); return; }
+  // Drop selection if the event disappears
+  useEffect(() => {
+    if (selectedId && !eventById.has(selectedId)) setSelectedId(null);
+    if (popover?.type === 'event' && !eventById.has(popover.id)) setPopover(null);
+    if (popover?.type === 'course' && !allMs.some((m) => m.key === popover.key) && !popover.key.startsWith('allday:')) setPopover(null);
+  }, [eventById, allMs, selectedId, popover]);
 
-    eventsHook?.updateEvent(d.event.id, {
-      startingTime: dragState.previewStart,
-      endingTime:   dragState.previewEnd,
-    });
-    dragRef.current = null;
-    setDragState(null);
-  }, [dragState, eventsHook]);
+  // ── Hover tracking (for paste target) ─────────────────────────
+  const onGridPointerMove = (e) => {
+    if (dragRef.current) return;
+    const loc = locate(e.clientX, e.clientY);
+    hoverRef.current = loc;
+    if (loc?.day !== hoverDay) setHoverDay(loc?.day ?? null);
+  };
+  const onGridPointerLeave = () => { hoverRef.current = null; setHoverDay(null); };
 
-  // ── Day events (layout) ───────────────────────────────────────
-  const dayEvents = useMemo(() => {
-    return DAYS.map((day) => {
-      const courses = schedule.selected.filter(
-        (c) => c.days?.includes(day) && c.startingTime && c.startingTime !== 'TBA'
-      );
-      // Apply drag preview to the dragged event
-      const customEvs = events
-        .filter((e) => e.days?.includes(day) && e.startingTime)
-        .map((e) => {
-          if (dragState && dragState.eventId === e.id) {
-            return { ...e, startingTime: dragState.previewStart, endingTime: dragState.previewEnd };
-          }
-          return e;
-        });
-      return layoutDay([...courses, ...customEvs]);
-    });
-  }, [schedule.selected, events, dragState]);
+  // ── Per-day render lists (with live drag preview) ─────────────
+  const dragPreviewMeeting = drag?.moved
+    ? (drag.kind === 'event'
+        ? { ...eventMeeting(eventById.get(drag.id) || { id: drag.id }), ...drag.preview }
+        : { key: '__new', ownerId: '__new', kind: 'ghost', label: 'New event', ...drag.preview })
+    : null;
+  const dragHits = dragPreviewMeeting ? collisionsFor(dragPreviewMeeting, othersFor(dragPreviewMeeting.ownerId)) : [];
 
-  const isEmpty = schedule.selected.length === 0 && events.length === 0;
+  const byDay = useMemo(() => {
+    const map = Object.fromEntries(days.map((d) => [d, []]));
+    for (const m of allMs) {
+      if (dragPreviewMeeting && m.key === dragPreviewMeeting.key) continue;
+      map[m.day]?.push(m);
+    }
+    if (dragPreviewMeeting) map[dragPreviewMeeting.day]?.push(dragPreviewMeeting);
+    for (const d of days) map[d] = layoutDay(map[d]);
+    return map;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [allMs, days.join(), drag]);
 
+  const isEmpty = !courses.length && !events.length;
+  const todayName = DAYS[(new Date().getDay() + 6) % 7];
+
+  // ── Render ────────────────────────────────────────────────────
   return (
-    <div
-      className="flex flex-col flex-1 overflow-hidden"
-      style={{ background: 'var(--bg)', cursor: dragState ? 'grabbing' : 'default' }}
-      onMouseMove={dragState ? handleMouseMove : undefined}
-      onMouseUp={dragState ? handleMouseUp : undefined}
-      onMouseLeave={dragState ? handleMouseUp : undefined}
-    >
-      {/* Day headers */}
-      <div className="flex border-b shrink-0"
-        style={{ background: 'var(--bg-card)', borderColor: 'var(--border)', paddingLeft: 52 }}>
-        {DAYS.map((day, i) => {
-          const isToday = today === i + 1;
-          return (
-            <div key={day} className="flex-1 flex items-center justify-center py-2.5 gap-1.5">
-              <span className="text-xs font-semibold uppercase tracking-widest"
-                style={{ color: isToday ? 'var(--primary)' : 'var(--text-faint)', letterSpacing: '0.1em' }}>
-                {DAY_SHORT[i]}
-              </span>
-              {isToday && <div className="w-1.5 h-1.5 rounded-full" style={{ background: 'var(--primary)' }} />}
-            </div>
-          );
-        })}
-      </div>
+    <div className="flex flex-col flex-1 min-h-0" style={{ background: 'var(--bg)' }}>
+      <ConflictBar
+        pairs={conflicts.pairs}
+        onJump={(p) => {
+          if (scrollRef.current) scrollRef.current.scrollTo({ top: Math.max(0, (p.start - MIN) * PX - 60), behavior: 'smooth' });
+          const ev = [p.a, p.b].find((m) => m.kind === 'event');
+          if (ev) setSelectedId(ev.ownerId);
+        }}
+      />
 
-      {/* Scrollable grid */}
-      <div ref={scrollRef} className="flex-1 overflow-y-auto thin-scroll relative" style={{ overflowX: 'hidden' }}>
-        <div className="flex" style={{ height: GRID_HEIGHT + 40 }}>
+      <div
+        ref={scrollRef}
+        className="flex-1 overflow-auto thin-scroll relative cal-scroll"
+        data-dragging={dragging && drag.moved ? drag.mode || 'create' : undefined}
+      >
+        {/* Sticky header: day names + all-day row */}
+        <div ref={headRef} className="cal-head">
+          <div className="flex" style={{ paddingLeft: GUTTER }}>
+            {days.map((day) => (
+              <div key={day} className="cal-dayname" data-today={day === todayName}>
+                <span>{DAY_SHORT[day]}</span>
+                {day === todayName && <span className="cal-today-dot" />}
+              </div>
+            ))}
+          </div>
+          <AllDayRow
+            days={days}
+            asyncCourses={asyncCourses}
+            tbaCourses={tbaCourses}
+            colorOf={colorOf}
+            activeKey={popover?.type === 'course' ? popover.key : null}
+            onOpen={(key) => setPopover({ type: 'course', key })}
+          />
+        </div>
 
+        <div className="flex relative" style={{ height: gridHeight + 24 }}
+          onPointerMove={onGridPointerMove} onPointerLeave={onGridPointerLeave}>
           {/* Time labels */}
-          <div className="shrink-0 relative" style={{ width: 52 }}>
-            {HOURS.map((h) => (
-              <div key={h} className="absolute flex items-start justify-end pr-2"
-                style={{ top: (h - START_HOUR) * HOUR_HEIGHT - 7, height: HOUR_HEIGHT, width: '100%' }}>
-                <span className="text-xs leading-none"
-                  style={{ color: 'var(--text-faint)', fontVariantNumeric: 'tabular-nums' }}>
-                  {formatHour(h)}
-                </span>
+          <div className="shrink-0 relative" style={{ width: GUTTER }}>
+            {hours.map((h) => (
+              <div key={h} className="cal-hour-label" style={{ top: (h * 60 - MIN) * PX }}>
+                {fmtHour(h % 24)}
               </div>
             ))}
           </div>
 
           {/* Day columns */}
           <div className="flex-1 flex">
-            {DAYS.map((day, di) => {
-              const isToday = today === di + 1;
-              const evts    = dayEvents[di];
-              return (
-                <div
-                  key={day}
-                  ref={(el) => { colRefs.current[di] = el; }}
-                  className="flex-1 relative border-l"
-                  style={{
-                    borderColor: 'var(--border)',
-                    background: isToday ? 'color-mix(in srgb, var(--primary) 3%, transparent)' : 'transparent',
-                  }}
-                >
-                  {/* Hour lines */}
-                  {HOURS.map((h) => (
-                    <div key={h} className="absolute left-0 right-0 border-t"
-                      style={{ top: (h - START_HOUR) * HOUR_HEIGHT, borderColor: 'var(--border)', opacity: 0.6 }} />
-                  ))}
-                  {/* 15-min tick marks (subtle) */}
-                  {HOURS.slice(0, -1).flatMap((h) => [15, 30, 45].map((m) => (
-                    <div key={`${h}-${m}`} className="absolute left-0 right-0 border-t"
-                      style={{
-                        top: (h - START_HOUR) * HOUR_HEIGHT + m * PX_PER_MIN,
-                        borderColor: 'var(--border)',
-                        borderStyle: m === 30 ? 'dashed' : 'solid',
-                        opacity: m === 30 ? 0.3 : 0.12,
-                      }} />
-                  )))}
+            {days.map((day) => (
+              <div
+                key={day}
+                ref={(el) => { colRefs.current[day] = el; }}
+                className="cal-col"
+                data-today={day === todayName}
+                data-paste-target={hasClipboard && hoverDay === day && !dragging ? true : undefined}
+                style={{ height: gridHeight }}
+                onPointerDown={(e) => beginCreate(e, day)}
+              >
+                {hours.slice(0, -1).map((h) => (
+                  <div key={h} className="cal-line" style={{ top: (h * 60 - MIN) * PX }}>
+                    <div className="cal-half" style={{ top: 30 * PX }} />
+                  </div>
+                ))}
+                {day === todayName && <NowLine min={MIN} max={MAX} />}
 
-                  {isToday && <NowLine />}
+                {byDay[day]?.map((m) => {
+                  const top = (m.start - MIN) * PX;
+                  const height = Math.max((m.end - m.start) * PX, 16);
+                  const pos = {
+                    top, height,
+                    left: `calc(${(m.col / m.cols) * 100}% + 2px)`,
+                    width: `calc(${100 / m.cols}% - 4px)`,
+                  };
+                  const isPreview = dragPreviewMeeting?.key === m.key;
 
-                  {/* Blocks */}
-                  {evts.map((ev) =>
-                    ev.isCustomEvent ? (
-                      <EventBlock
-                        key={ev.id + day}
-                        event={ev}
-                        col={ev.col}
-                        totalCols={ev.totalCols}
-                        onRemove={eventsHook?.removeEvent || (() => {})}
-                        onDragStart={handleDragStart}
-                        onResizeStart={handleResizeStart}
-                        isDragging={dragState?.eventId === ev.id}
-                        previewStart={dragState?.eventId === ev.id ? dragState.previewStart : null}
-                        previewEnd={dragState?.eventId === ev.id ? dragState.previewEnd : null}
-                      />
-                    ) : (
-                      <CourseBlock
-                        key={ev.id + day}
-                        course={ev}
-                        col={ev.col}
-                        totalCols={ev.totalCols}
-                        hasConflict={schedule.conflicts.has(ev.id)}
-                        onRemove={schedule.remove}
-                        colorOverride={schedule.colorOverrides?.[ev.id]}
-                        onSetColor={schedule.setColor}
-                        onResetColor={schedule.resetColor}
-                      />
-                    )
-                  )}
-                </div>
-              );
-            })}
+                  if (m.kind === 'ghost') {
+                    return (
+                      <div key="__new" className="cal-block cal-ghost" data-conflict={dragHits.length > 0 || undefined}
+                        style={{ ...pos, '--c': EVENT_COLORS[0].value }}>
+                        <p className="cb-title">New event</p>
+                        <p className="cb-sub">{fmtRange(m.start, m.end, { compact: true })}</p>
+                      </div>
+                    );
+                  }
+
+                  if (m.kind === 'event') {
+                    const ev = eventById.get(m.ownerId);
+                    if (!ev) return null;
+                    const conflict = isPreview ? dragHits.length > 0 : conflicts.keys.has(m.key);
+                    return (
+                      <div
+                        key={m.key}
+                        data-block={m.key}
+                        className="cal-block cal-event"
+                        data-selected={selectedId === ev.id || undefined}
+                        data-dragging={isPreview || undefined}
+                        data-conflict={conflict || undefined}
+                        style={{ ...pos, '--c': ev.color }}
+                        onPointerDown={(e) => beginEventDrag(e, ev, 'move')}
+                        title={`${ev.title}\n${fmtRange(m.start, m.end)}`}
+                      >
+                        <div className="rz rz-top" onPointerDown={(e) => beginEventDrag(e, ev, 'resize-start')} />
+                        <p className="cb-title">{ev.title}</p>
+                        {height >= 30 && <p className="cb-sub">{fmtRange(m.start, m.end, { compact: true })}</p>}
+                        {conflict && <span className="cb-warn"><WarnIcon className="w-3 h-3" /></span>}
+                        <div className="rz rz-bottom" onPointerDown={(e) => beginEventDrag(e, ev, 'resize-end')} />
+                      </div>
+                    );
+                  }
+
+                  const course = courseById.get(m.ownerId);
+                  if (!course) return null;
+                  const conflict = conflicts.keys.has(m.key);
+                  const where = m.kind === 'lab' ? course.lab : course;
+                  return (
+                    <div
+                      key={m.key}
+                      data-block={m.key}
+                      className="cal-block cal-course"
+                      data-conflict={conflict || undefined}
+                      data-active={popover?.key === m.key || undefined}
+                      style={{ ...pos, '--c': colorOf(course) }}
+                      onPointerDown={(e) => e.stopPropagation()}
+                      onClick={() => { setSelectedId(null); setPopover({ type: 'course', key: m.key }); }}
+                    >
+                      <p className="cb-title">{m.label}</p>
+                      {height >= 34 && <p className="cb-sub cb-strong">{course.title}</p>}
+                      {height >= 52 && (
+                        <p className="cb-sub">
+                          {fmtRange(m.start, m.end, { compact: true })}
+                          {where?.building ? ` · ${where.building}${where.room ? ` ${where.room}` : ''}` : ''}
+                        </p>
+                      )}
+                      {conflict && <span className="cb-warn"><WarnIcon className="w-3 h-3" /></span>}
+                    </div>
+                  );
+                })}
+              </div>
+            ))}
           </div>
         </div>
 
-        {/* Empty state */}
         {isEmpty && (
-          <div className="absolute inset-0 flex flex-col items-center justify-center pointer-events-none gap-3">
-            <div className="w-16 h-16 rounded-2xl flex items-center justify-center"
-              style={{ background: 'var(--bg-card)', boxShadow: 'var(--shadow-md)' }}>
-              <svg className="w-8 h-8" style={{ color: 'var(--text-faint)' }} fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={1.25}>
-                <path strokeLinecap="round" strokeLinejoin="round" d="M8 7V3m8 4V3m-9 8h10M5 21h14a2 2 0 002-2V7a2 2 0 00-2-2H5a2 2 0 00-2 2v12a2 2 0 002 2z" />
-              </svg>
-            </div>
-            <div className="text-center">
-              <p className="text-sm font-semibold" style={{ color: 'var(--text-muted)' }}>Your schedule is empty</p>
-              <p className="text-xs mt-1" style={{ color: 'var(--text-faint)' }}>Search for courses in the sidebar and add them here</p>
-            </div>
+          <div className="cal-empty">
+            <p className="cal-empty-title">Your week is empty</p>
+            <p className="cal-empty-sub">Add classes from the sidebar, or drag on the grid to create an event.</p>
           </div>
         )}
       </div>
 
-      {/* Drag tooltip */}
-      {dragState && <DragTooltip previewStart={dragState.previewStart} previewEnd={dragState.previewEnd} />}
+      {/* Live drag readout */}
+      {drag?.moved && (
+        <div className="drag-pill" data-conflict={dragHits.length > 0 || undefined}>
+          {dragHits.length > 0 && <WarnIcon className="w-3.5 h-3.5" />}
+          <span>{DAY_SHORT[drag.preview.day]} · {fmtRange(drag.preview.start, drag.preview.end)}</span>
+          {dragHits.length > 0 && <span className="opacity-80">· overlaps {uniq(dragHits.map((m) => m.label)).join(', ')}</span>}
+          <span className="drag-pill-hint">Esc to cancel</span>
+        </div>
+      )}
+
+      {/* Popovers */}
+      {popover?.type === 'event' && !drag && eventById.get(popover.id) && (
+        <EventPopover
+          event={eventById.get(popover.id)}
+          days={DAYS}
+          autoFocus={popover.focus}
+          conflictWith={conflicts.withMap.get(popover.id)}
+          onChange={(patch) => applyChange(popover.id, patch)}
+          onDelete={() => deleteEvent(popover.id)}
+          onClose={() => setPopover(null)}
+        />
+      )}
+      {popover?.type === 'course' && (() => {
+        const key = popover.key;
+        let meeting = allMs.find((m) => m.key === key);
+        let course = meeting && courseById.get(meeting.ownerId);
+        if (!meeting && key.startsWith('allday:')) {
+          course = courseById.get(key.split(':')[1]);
+          meeting = course && { key, ownerId: course.id, kind: 'course', day: null, start: null, end: null };
+        }
+        if (!course) return null;
+        return (
+          <CoursePopover
+            course={course}
+            meeting={meeting}
+            color={colorOf(course)}
+            isOverride={!!colorOverrides[course.id]}
+            conflictWith={conflicts.withMap.get(course.id)}
+            onSetColor={onSetColor}
+            onResetColor={onResetColor}
+            onRemove={onRemoveCourse}
+            onClose={() => setPopover(null)}
+          />
+        );
+      })()}
+    </div>
+  );
+}
+
+// ─── All-day row (async + time-TBA classes) ───────────────────────
+function AllDayRow({ days, asyncCourses, tbaCourses, colorOf, activeKey, onOpen }) {
+  if (!asyncCourses.length && !tbaCourses.length) return null;
+  const chip = (c, key, sub) => (
+    <button key={key} data-block={key} className="allday-chip" data-active={activeKey === key || undefined}
+      style={{ '--c': colorOf(c) }} onClick={() => onOpen(key)} title={`${c.code} — ${c.title}`}>
+      <span className="allday-code">{c.code}</span>
+      <span className="allday-sub">{sub}</span>
+    </button>
+  );
+  return (
+    <div className="allday">
+      <div className="allday-label" style={{ width: GUTTER }}>All day</div>
+      <div className="flex-1 min-w-0">
+        {asyncCourses.length > 0 && (
+          <div className="allday-span">
+            {asyncCourses.map((c) => chip(c, `allday:${c.id}`, c.mode === 'online-async' ? 'Online · anytime' : `${MODE_LABELS[c.mode]} · no set time`))}
+          </div>
+        )}
+        {tbaCourses.length > 0 && (
+          <div className="flex">
+            {days.map((d) => (
+              <div key={d} className="allday-cell">
+                {tbaCourses.filter((c) => c.days.includes(d)).map((c) => chip(c, `allday:${c.id}:${d}`, 'Time TBA'))}
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+// ─── Conflict bar ─────────────────────────────────────────────────
+function ConflictBar({ pairs, onJump }) {
+  const [open, setOpen] = useState(true);
+  const groups = useMemo(() => {
+    const map = new Map();
+    for (const p of pairs) {
+      const k = [p.a.ownerId + p.a.kind, p.b.ownerId + p.b.kind].sort().join('|');
+      if (!map.has(k)) map.set(k, { a: p.a.label, b: p.b.label, items: [] });
+      map.get(k).items.push(p);
+    }
+    return [...map.values()];
+  }, [pairs]);
+  if (!groups.length) return null;
+
+  return (
+    <div className="conflict-bar" role="alert">
+      <button className="conflict-head" onClick={() => setOpen((o) => !o)} aria-expanded={open}>
+        <WarnIcon />
+        <span className="font-semibold">
+          {groups.length} scheduling conflict{groups.length !== 1 ? 's' : ''}
+        </span>
+        <span className="conflict-hint">These items overlap — move an event or swap a section.</span>
+        <svg className="w-3.5 h-3.5 ml-auto transition-transform" style={{ transform: open ? 'rotate(180deg)' : 'none' }}
+          viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2.5}><path d="M19 9l-7 7-7-7" /></svg>
+      </button>
+      {open && (
+        <ul className="conflict-list">
+          {groups.map((g) => (
+            <li key={g.a + g.b}>
+              <button onClick={() => onJump(g.items[0])}>
+                <b>{g.a}</b> overlaps <b>{g.b}</b>
+                <span className="conflict-when">
+                  {g.items.map((p) => `${DAY_SHORT[p.day]} ${fmtRange(p.start, p.end, { compact: true })}`).join(' · ')}
+                </span>
+              </button>
+            </li>
+          ))}
+        </ul>
+      )}
+    </div>
+  );
+}
+
+// ─── Now line ─────────────────────────────────────────────────────
+function NowLine({ min, max }) {
+  const [mins, setMins] = useState(() => { const n = new Date(); return n.getHours() * 60 + n.getMinutes(); });
+  useEffect(() => {
+    const id = setInterval(() => { const n = new Date(); setMins(n.getHours() * 60 + n.getMinutes()); }, 30_000);
+    return () => clearInterval(id);
+  }, []);
+  if (mins < min || mins > max) return null;
+  return (
+    <div className="now-line" style={{ top: (mins - min) * PX }}>
+      <span className="now-dot" />
     </div>
   );
 }

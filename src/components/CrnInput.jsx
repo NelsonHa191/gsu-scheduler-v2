@@ -81,7 +81,7 @@ export default function CrnInput({ courses, schedule }) {
               {/* Slot number badge */}
               <span
                 className="absolute left-2 text-xs select-none pointer-events-none"
-                style={{ color: 'var(--text-faint)', fontFamily: 'JetBrains Mono, monospace', fontSize: 10 }}
+                style={{ color: 'var(--text-faint)', fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace', fontSize: 10 }}
               >
                 {i + 1}
               </span>
@@ -99,7 +99,7 @@ export default function CrnInput({ courses, schedule }) {
                   borderColor,
                   color: 'var(--text)',
                   fontSize: 12,
-                  fontFamily: 'JetBrains Mono, monospace',
+                  fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace',
                 }}
               />
               {/* Status icon */}
@@ -137,13 +137,13 @@ export default function CrnInput({ courses, schedule }) {
           </div>
           {results.filter((r) => !r.course).map(({ crn }) => (
             <div key={crn} className="flex items-center gap-2 px-2 py-1 rounded-lg" style={{ background: '#ef444412' }}>
-              <span className="text-xs font-bold" style={{ color: '#ef4444', fontFamily: 'JetBrains Mono, monospace' }}>{crn}</span>
+              <span className="text-xs font-bold" style={{ color: '#ef4444', fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace' }}>{crn}</span>
               <span className="text-xs" style={{ color: '#ef4444' }}>not found</span>
             </div>
           ))}
           {results.filter((r) => r.course).map(({ crn, course }) => (
             <div key={crn} className="flex items-center gap-2 px-2 py-1 rounded-lg" style={{ background: '#10b98112' }}>
-              <span className="text-xs font-bold" style={{ color: '#10b981', fontFamily: 'JetBrains Mono, monospace' }}>{crn}</span>
+              <span className="text-xs font-bold" style={{ color: '#10b981', fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace' }}>{crn}</span>
               <span className="text-xs truncate" style={{ color: 'var(--text-muted)' }}>{course.code} — {course.title}</span>
             </div>
           ))}

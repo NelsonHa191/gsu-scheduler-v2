@@ -1,6 +1,5 @@
 // src/hooks/useSchedule.js
 import { useState, useEffect, useCallback } from 'react';
-import { findConflicts } from '../utils/conflicts';
 import { getSharedIds } from '../utils/shareLink';
 
 const STORAGE_KEY = 'gsu_schedule_v2';
@@ -93,12 +92,11 @@ export function useSchedule(allCourses) {
     });
   }, []);
 
-  const conflicts = findConflicts(selected);
   const totalCredits = selected.reduce((sum, c) => sum + (c.hours || 0), 0);
 
   return {
     selected, add, remove, toggle, clear, isSelected,
-    conflicts, totalCredits,
+    totalCredits,
     colorOverrides, setColor, resetColor,
   };
 }

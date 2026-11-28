@@ -17,9 +17,9 @@ export function useSemester() {
         setLoadingSemesters(false);
       })
       .catch(() => {
-        // Fallback: try the old courses.json directly
-        setSemesters([{ id: 'default', label: 'Current Semester', file: 'data/courses.json' }]);
+        setSemesters([]);
         setLoadingSemesters(false);
+        setLoadingCourses(false);
       });
   }, []);
 

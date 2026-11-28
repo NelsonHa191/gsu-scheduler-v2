@@ -11,7 +11,7 @@ export default {
       },
       colors: {
         gsu: {
-          blue: '#003594',
+          blue: '#0039A6',
           light: '#4f8ef7',
         },
       },

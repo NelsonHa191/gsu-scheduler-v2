@@ -1,260 +1,213 @@
 // src/components/Sidebar.jsx
-import { useState, useMemo, useCallback, useRef } from 'react';
+import { useState, useMemo, useRef, useEffect } from 'react';
 import CourseCard from './CourseCard';
-import { LEVEL_COLORS } from '../utils/colors';
-import { EVENT_COLORS } from '../hooks/useEvents';
 import CrnInput from './CrnInput';
+import { LEVEL_COLORS, MODE_LABELS } from '../utils/colors';
+import { EVENT_COLORS, EVENT_TYPES } from '../hooks/useEvents';
+import { DAYS, DAY_SHORT, fmtRange, fmtTime, parseHHMM } from '../utils/time';
+import { filterCourses, EMPTY_FILTERS, activeFilterCount } from '../utils/filters';
+import { allMeetings, collisionsFor, eventMeeting } from '../utils/conflicts';
+import { useToast } from './Toast';
 
-const LEVELS = ['Bachelor', 'Associates', 'Graduates', 'Law'];
-const DELIVERY_MODES = ['Face to Face', 'Online', 'Hybrid'];
-const ALL_DAYS = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'];
-const DAY_SHORT = { Monday: 'Mon', Tuesday: 'Tue', Wednesday: 'Wed', Thursday: 'Thu', Friday: 'Fri', Saturday: 'Sat', Sunday: 'Sun' };
+const LEVELS = ['Bachelor', 'Graduates', 'Associates', 'Law'];
+const MODES = ['in-person', 'hybrid', 'online-sync', 'online-async'];
+const CAMPUS_ORDER = ['Atlanta', 'Online', 'Alpharetta', 'Clarkston', 'Decatur', 'Dunwoody', 'Newton', 'Off-Campus', 'Other'];
+const RESULT_LIMIT = 100;
+const FILTERS_KEY = 'gsu_filters_v1';
+const TIME_OPTIONS = Array.from({ length: 31 }, (_, i) => 7 * 60 + i * 30); // 7:00 AM … 10:00 PM
 
-const EVENT_TYPES = [
-  { value: 'club',  label: 'Club / Org',  icon: '🎓' },
-  { value: 'work',  label: 'Work',         icon: '💼' },
-  { value: 'study', label: 'Study',        icon: '📖' },
-  { value: 'gym',   label: 'Gym',          icon: '🏋️' },
-  { value: 'other', label: 'Other',        icon: '📌' },
-];
-
-function debounce(fn, ms) {
-  let t;
-  return (...args) => { clearTimeout(t); t = setTimeout(() => fn(...args), ms); };
+function loadFilters() {
+  try { return { ...EMPTY_FILTERS, ...JSON.parse(localStorage.getItem(FILTERS_KEY)) }; }
+  catch { return EMPTY_FILTERS; }
 }
 
 // ─── Main Sidebar ────────────────────────────────────────────────
 export default function Sidebar({ courses, loading, schedule, eventsHook }) {
-  const [mainTab, setMainTab] = useState('courses'); // 'courses' | 'events'
-
+  const [tab, setTab] = useState('courses');
   return (
-    <aside
-      className="flex flex-col h-full border-r"
-      style={{ width: 300, minWidth: 300, background: 'var(--bg-card)', borderColor: 'var(--border)' }}
-    >
-      {/* Top-level tabs: Courses / Events */}
-      <div className="flex border-b shrink-0" style={{ borderColor: 'var(--border)' }}>
-        <TopTab active={mainTab === 'courses'} onClick={() => setMainTab('courses')}>
-          <svg className="w-3.5 h-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
-            <path strokeLinecap="round" strokeLinejoin="round" d="M12 6.253v13m0-13C10.832 5.477 9.246 5 7.5 5S4.168 5.477 3 6.253v13C4.168 18.477 5.754 18 7.5 18s3.332.477 4.5 1.253m0-13C13.168 5.477 14.754 5 16.5 5c1.747 0 3.332.477 4.5 1.253v13C19.832 18.477 18.247 18 16.5 18c-1.746 0-3.332.477-4.5 1.253" />
-          </svg>
-          Courses
-        </TopTab>
-        <TopTab active={mainTab === 'events'} onClick={() => setMainTab('events')}>
-          <svg className="w-3.5 h-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
-            <path strokeLinecap="round" strokeLinejoin="round" d="M8 7V3m8 4V3m-9 8h10M5 21h14a2 2 0 002-2V7a2 2 0 00-2-2H5a2 2 0 00-2 2v12a2 2 0 002 2z" />
-          </svg>
-          Events
-          {eventsHook.events.length > 0 && (
-            <span
-              className="ml-1 px-1.5 py-0.5 rounded-full text-xs font-bold"
-              style={{ background: 'var(--primary)', color: 'var(--primary-fg)', fontSize: 10 }}
-            >
-              {eventsHook.events.length}
-            </span>
-          )}
-        </TopTab>
+    <aside className="sidebar">
+      <div className="tabs">
+        <button data-active={tab === 'courses' || undefined} onClick={() => setTab('courses')}>
+          Classes {schedule.selected.length > 0 && <span className="count">{schedule.selected.length}</span>}
+        </button>
+        <button data-active={tab === 'events' || undefined} onClick={() => setTab('events')}>
+          Events {eventsHook.events.length > 0 && <span className="count">{eventsHook.events.length}</span>}
+        </button>
       </div>
-
-      {mainTab === 'courses'
-        ? <CoursesPanel courses={courses} loading={loading} schedule={schedule} />
-        : <EventsPanel eventsHook={eventsHook} />
-      }
+      {tab === 'courses'
+        ? <CoursesPanel courses={courses} loading={loading} schedule={schedule} events={eventsHook.events} />
+        : <EventsPanel eventsHook={eventsHook} schedule={schedule} />}
     </aside>
   );
 }
 
 // ─── Courses Panel ───────────────────────────────────────────────
-function CoursesPanel({ courses, loading, schedule }) {
+function CoursesPanel({ courses, loading, schedule, events }) {
   const [query, setQuery] = useState('');
-  const [debouncedQuery, setDebouncedQuery] = useState('');
-  const [levelFilter, setLevelFilter] = useState(new Set());
-  const [campusFilter, setCampusFilter] = useState('');
-  const [modeFilter, setModeFilter] = useState('');
-  const [subTab, setSubTab] = useState('search'); // 'search' | 'selected'
+  const [debounced, setDebounced] = useState('');
+  const [filters, setFilters] = useState(loadFilters);
+  const [more, setMore] = useState(false);
+  const [sub, setSub] = useState('search');
 
-  const debouncedSet = useCallback(debounce(setDebouncedQuery, 180), []);
+  useEffect(() => {
+    const t = setTimeout(() => setDebounced(query), 150);
+    return () => clearTimeout(t);
+  }, [query]);
+  useEffect(() => { localStorage.setItem(FILTERS_KEY, JSON.stringify(filters)); }, [filters]);
 
-  const handleQuery = (e) => { setQuery(e.target.value); debouncedSet(e.target.value); };
+  const campuses = useMemo(() => {
+    const present = new Set(courses.map((c) => c.campus));
+    return CAMPUS_ORDER.filter((c) => present.has(c));
+  }, [courses]);
+  const subjects = useMemo(() => [...new Set(courses.map((c) => c.subject))].sort(), [courses]);
 
-  const campuses = useMemo(
-    () => [...new Set(courses.map((c) => c.campus).filter(Boolean))].sort(),
-    [courses]
-  );
+  const busy = useMemo(() => (filters.fits ? allMeetings(schedule.selected, events) : []), [filters.fits, schedule.selected, events]);
+  const filterCount = activeFilterCount(filters);
+  const hasFilters = filterCount > 0;
+  const q = debounced.trim();
 
   const results = useMemo(() => {
-    if (!debouncedQuery.trim() && !levelFilter.size && !campusFilter && !modeFilter) return [];
-    const q = debouncedQuery.toLowerCase().trim();
-    return courses.filter((c) => {
-      if (levelFilter.size && !levelFilter.has(c.level)) return false;
-      if (campusFilter && c.campus !== campusFilter) return false;
-      if (modeFilter) {
-        const cm = c.classType?.toLowerCase() || '';
-        if (modeFilter === 'Online' && !cm.includes('online')) return false;
-        if (modeFilter === 'Face to Face' && !cm.includes('face')) return false;
-        if (modeFilter === 'Hybrid' && !cm.includes('hybrid')) return false;
-      }
-      if (!q) return true;
-      return (
-        c.title?.toLowerCase().includes(q) ||
-        c.subject?.toLowerCase().includes(q) ||
-        c.code?.toLowerCase().includes(q) ||
-        c.id?.includes(q) ||
-        c.instructor?.toLowerCase().includes(q)
-      );
-    }).slice(0, 80);
-  }, [debouncedQuery, levelFilter, campusFilter, modeFilter, courses]);
+    if (!q && !hasFilters) return [];
+    return filterCourses(courses, q, filters, busy, RESULT_LIMIT);
+  }, [q, hasFilters, filters, busy, courses]);
 
-  const toggleLevel = (l) =>
-    setLevelFilter((prev) => { const n = new Set(prev); n.has(l) ? n.delete(l) : n.add(l); return n; });
+  const set = (k, v) => setFilters((f) => ({ ...f, [k]: v }));
+  const toggle = (k, v) => setFilters((f) => ({ ...f, [k]: f[k].includes(v) ? f[k].filter((x) => x !== v) : [...f[k], v] }));
+  const moreCount = filterCount - (filters.campus ? 1 : 0) - (filters.subject ? 1 : 0) - (filters.modes.length ? 1 : 0);
 
-  const hasFilters = levelFilter.size || campusFilter || modeFilter;
+  const card = (course, selected) => (
+    <CourseCard
+      key={course.id}
+      course={course}
+      isSelected={selected}
+      conflictWith={schedule.conflictWith(course.id)}
+      onToggle={() => (selected ? schedule.remove(course.id) : schedule.add(course))}
+      colorOverride={schedule.colorOverrides?.[course.id]}
+    />
+  );
 
   return (
     <>
-      {/* CRN Quick Add */}
       <CrnInput courses={courses} schedule={schedule} />
 
-      {/* Sub-tabs: Search / Selected */}
-      <div className="flex border-b" style={{ borderColor: 'var(--border)' }}>
-        <SubTab active={subTab === 'search'} onClick={() => setSubTab('search')}>Search</SubTab>
-        <SubTab active={subTab === 'selected'} onClick={() => setSubTab('selected')}>
-          Selected
-          {schedule.selected.length > 0 && (
-            <span
-              className="ml-1.5 px-1.5 py-0.5 rounded-full text-xs font-bold"
-              style={{ background: 'var(--primary)', color: 'var(--primary-fg)', fontSize: 10 }}
-            >
-              {schedule.selected.length}
-            </span>
-          )}
-        </SubTab>
+      <div className="subtabs">
+        <button data-active={sub === 'search' || undefined} onClick={() => setSub('search')}>Search</button>
+        <button data-active={sub === 'selected' || undefined} onClick={() => setSub('selected')}>
+          My classes {schedule.selected.length > 0 && <span className="count">{schedule.selected.length}</span>}
+        </button>
       </div>
 
-      {subTab === 'search' ? (
+      {sub === 'search' ? (
         <>
-          {/* Search input */}
-          <div className="p-3 border-b" style={{ borderColor: 'var(--border)' }}>
-            <div
-              className="flex items-center gap-2 px-3 py-2 rounded-lg border"
-              style={{ background: 'var(--bg-input)', borderColor: 'var(--border)' }}
-            >
-              <svg className="w-3.5 h-3.5 shrink-0" style={{ color: 'var(--text-faint)' }} fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
+          <div className="panel-section">
+            <label className="search">
+              <svg className="w-3.5 h-3.5 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
                 <path strokeLinecap="round" strokeLinejoin="round" d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z" />
               </svg>
-              <input
-                type="text"
-                value={query}
-                onChange={handleQuery}
-                placeholder="Course, subject, CRN, instructor…"
-                className="flex-1 bg-transparent outline-none text-xs"
-                style={{ color: 'var(--text)', fontFamily: 'Figtree, sans-serif' }}
-              />
-              {query && (
-                <button onClick={() => { setQuery(''); setDebouncedQuery(''); }} style={{ color: 'var(--text-faint)' }}>
-                  <svg className="w-3.5 h-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
-                    <path strokeLinecap="round" strokeLinejoin="round" d="M6 18L18 6M6 6l12 12" />
-                  </svg>
-                </button>
-              )}
-            </div>
-          </div>
+              <input value={query} onChange={(e) => setQuery(e.target.value)} placeholder="CSC 1301, calculus, CRN, instructor…" aria-label="Search classes" />
+              {query && <button onClick={() => setQuery('')} aria-label="Clear search">×</button>}
+            </label>
 
-          {/* Filters */}
-          <div className="p-3 space-y-3 border-b" style={{ borderColor: 'var(--border)' }}>
-            <div>
-              <p className="text-xs font-semibold mb-1.5 uppercase tracking-wider" style={{ color: 'var(--text-faint)' }}>Level</p>
-              <div className="flex flex-wrap gap-1.5">
-                {LEVELS.map((l) => {
-                  const lc = LEVEL_COLORS[l];
-                  const active = levelFilter.has(l);
-                  return (
-                    <button
-                      key={l}
-                      onClick={() => toggleLevel(l)}
-                      className="px-2.5 py-1 rounded-full text-xs font-medium border transition-all"
-                      style={{
-                        borderColor: active ? lc.dot : 'var(--border)',
-                        background: active ? lc.dot + '22' : 'transparent',
-                        color: active ? lc.dot : 'var(--text-muted)',
-                      }}
-                    >
-                      {l}
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
-            <div className="grid grid-cols-2 gap-2">
-              <FilterSelect value={campusFilter} onChange={(e) => setCampusFilter(e.target.value)}>
+            <div className="filter-row">
+              <select className="select" value={filters.campus} onChange={(e) => set('campus', e.target.value)} aria-label="Campus">
                 <option value="">All campuses</option>
                 {campuses.map((c) => <option key={c} value={c}>{c}</option>)}
-              </FilterSelect>
-              <FilterSelect value={modeFilter} onChange={(e) => setModeFilter(e.target.value)}>
-                <option value="">All modes</option>
-                {DELIVERY_MODES.map((m) => <option key={m} value={m}>{m}</option>)}
-              </FilterSelect>
+              </select>
+              <select className="select" value={filters.subject} onChange={(e) => set('subject', e.target.value)} aria-label="Subject">
+                <option value="">All subjects</option>
+                {subjects.map((s) => <option key={s} value={s}>{s}</option>)}
+              </select>
             </div>
-            {hasFilters && (
-              <button
-                onClick={() => { setLevelFilter(new Set()); setCampusFilter(''); setModeFilter(''); }}
-                className="text-xs"
-                style={{ color: 'var(--text-muted)' }}
-              >
-                Clear filters ×
+            <div className="chips">
+              {MODES.map((m) => (
+                <button key={m} className="chip" data-active={filters.modes.includes(m) || undefined} onClick={() => toggle('modes', m)}>{MODE_LABELS[m]}</button>
+              ))}
+            </div>
+
+            <div className="flex items-center justify-between">
+              <button className="more-toggle" onClick={() => setMore((o) => !o)} aria-expanded={more}>
+                <svg className="w-3 h-3 transition-transform" style={{ transform: more ? 'rotate(90deg)' : 'none' }} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={3}><path d="M9 5l7 7-7 7" /></svg>
+                More filters {moreCount > 0 && <span className="count">{moreCount}</span>}
               </button>
+              {hasFilters && <button className="chip-clear" onClick={() => setFilters(EMPTY_FILTERS)}>Clear all</button>}
+            </div>
+
+            {more && (
+              <div className="more-filters">
+                <label className="toggle-row">
+                  <input type="checkbox" checked={filters.fits} onChange={(e) => set('fits', e.target.checked)} />
+                  <span>
+                    Fits my schedule
+                    <span className="hint block">Hide sections that clash with your classes or events</span>
+                  </span>
+                </label>
+
+                <div>
+                  <p className="filter-label">Only on these days</p>
+                  <div className="day-picker day-picker-6">
+                    {DAYS.slice(0, 6).map((d) => (
+                      <button key={d} data-active={filters.days.includes(d) || undefined} onClick={() => toggle('days', d)} aria-label={d}>{DAY_SHORT[d].slice(0, 2)}</button>
+                    ))}
+                  </div>
+                </div>
+
+                <div>
+                  <p className="filter-label">Time window</p>
+                  <div className="filter-row">
+                    <select className="select" value={filters.after ?? ''} onChange={(e) => set('after', e.target.value === '' ? null : Number(e.target.value))} aria-label="Starts at or after">
+                      <option value="">Start any time</option>
+                      {TIME_OPTIONS.map((m) => <option key={m} value={m}>After {fmtTime(m)}</option>)}
+                    </select>
+                    <select className="select" value={filters.before ?? ''} onChange={(e) => set('before', e.target.value === '' ? null : Number(e.target.value))} aria-label="Ends at or before">
+                      <option value="">End any time</option>
+                      {TIME_OPTIONS.map((m) => <option key={m} value={m}>By {fmtTime(m)}</option>)}
+                    </select>
+                  </div>
+                </div>
+
+                <div>
+                  <p className="filter-label">Credits</p>
+                  <div className="chips">
+                    {[1, 2, 3, 4].map((n) => (
+                      <button key={n} className="chip" data-active={filters.credits.includes(n) || undefined} onClick={() => toggle('credits', n)}>{n === 4 ? '4+' : n}</button>
+                    ))}
+                  </div>
+                </div>
+
+                <div>
+                  <p className="filter-label">Level</p>
+                  <div className="chips">
+                    {LEVELS.map((l) => (
+                      <button key={l} className="chip" data-active={filters.levels.includes(l) || undefined} onClick={() => toggle('levels', l)}>{LEVEL_COLORS[l].label}</button>
+                    ))}
+                  </div>
+                </div>
+              </div>
             )}
           </div>
 
-          {/* Results */}
-          <div className="flex-1 overflow-y-auto thin-scroll">
+          <div className="flex-1 overflow-y-auto thin-scroll pb-2">
             {loading ? <LoadingState /> :
-             !debouncedQuery && !hasFilters ? <EmptySearch /> :
-             results.length === 0 ? <NoResults /> : (
-              <div>
-                <div className="px-3 py-2 text-xs" style={{ color: 'var(--text-faint)' }}>
-                  {results.length === 80 ? '80+ results' : `${results.length} result${results.length !== 1 ? 's' : ''}`}
-                </div>
-                {results.map((course) => (
-                  <CourseCard
-                    key={course.id}
-                    course={course}
-                    isSelected={schedule.isSelected(course.id)}
-                    hasConflict={schedule.conflicts.has(course.id)}
-                    onToggle={() => schedule.toggle(course)}
-                    colorOverride={schedule.colorOverrides?.[course.id]}
-                  />
-                ))}
-              </div>
-            )}
+              !q && !hasFilters ? <Empty title="Find a class" sub="Search by course code, title, CRN or instructor." /> :
+              results.length === 0 ? <Empty title="No matches" sub="Try a different search or loosen the filters." /> : (
+                <>
+                  <p className="result-count">{results.length > RESULT_LIMIT ? `${RESULT_LIMIT}+ results — keep typing to narrow` : `${results.length} result${results.length !== 1 ? 's' : ''}`}</p>
+                  {results.slice(0, RESULT_LIMIT).map((c) => card(c, schedule.isSelected(c.id)))}
+                </>
+              )}
           </div>
         </>
       ) : (
-        /* Selected sub-tab */
-        <div className="flex-1 overflow-y-auto thin-scroll">
+        <div className="flex-1 overflow-y-auto thin-scroll pb-2">
           {schedule.selected.length === 0 ? (
-            <div className="flex flex-col items-center justify-center h-40 gap-2 px-6 text-center">
-              <p className="text-sm font-medium" style={{ color: 'var(--text-muted)' }}>No courses added yet</p>
-              <p className="text-xs" style={{ color: 'var(--text-faint)' }}>Search and add courses to build your schedule</p>
-            </div>
+            <Empty title="No classes yet" sub="Search and add classes to build your week." />
           ) : (
             <>
-              <div className="px-3 py-2.5 flex items-center justify-between border-b" style={{ borderColor: 'var(--border)' }}>
-                <span className="text-xs" style={{ color: 'var(--text-faint)' }}>
-                  {schedule.totalCredits} credit{schedule.totalCredits !== 1 ? 's' : ''} · {schedule.selected.length} course{schedule.selected.length !== 1 ? 's' : ''}
-                </span>
-                <button onClick={schedule.clear} className="text-xs" style={{ color: 'var(--text-muted)' }}>Clear all</button>
+              <div className="result-count flex items-center justify-between">
+                <span>{schedule.totalCredits} credits · {schedule.selected.length} class{schedule.selected.length !== 1 ? 'es' : ''}</span>
+                <button className="link" onClick={schedule.clear}>Clear all</button>
               </div>
-              {schedule.selected.map((course) => (
-                <CourseCard
-                  key={course.id}
-                  course={course}
-                  isSelected
-                  hasConflict={schedule.conflicts.has(course.id)}
-                  onToggle={() => schedule.remove(course.id)}
-                  colorOverride={schedule.colorOverrides?.[course.id]}
-                />
-              ))}
+              {schedule.selected.map((c) => card(c, true))}
             </>
           )}
         </div>
@@ -264,358 +217,118 @@ function CoursesPanel({ courses, loading, schedule }) {
 }
 
 // ─── Events Panel ────────────────────────────────────────────────
-function EventsPanel({ eventsHook }) {
-  const { events, addEvent, removeEvent } = eventsHook;
+const EMPTY_FORM = { title: '', type: 'other', days: [], start: '09:00', end: '10:00', color: EVENT_COLORS[0].value };
 
-  const EMPTY = {
-    title: '',
-    type: 'other',
-    days: [],
-    startHour: '',
-    startMin: '',
-    startAmpm: 'AM',
-    endHour: '',
-    endMin: '',
-    endAmpm: 'PM',
-    color: EVENT_COLORS[0].value,
-  };
-
-  const [form, setForm] = useState(EMPTY);
+function EventsPanel({ eventsHook, schedule }) {
+  const { events, addEvents, removeEvent, restoreEvent } = eventsHook;
+  const toast = useToast();
+  const [form, setForm] = useState(EMPTY_FORM);
   const [error, setError] = useState('');
+  const titleRef = useRef(null);
+  const set = (k, v) => setForm((f) => ({ ...f, [k]: v }));
 
-  const set = (key, val) => setForm((f) => ({ ...f, [key]: val }));
+  const toggleDay = (d) => set('days', form.days.includes(d) ? form.days.filter((x) => x !== d) : [...form.days, d]);
 
-  const toggleDay = (day) =>
-    setForm((f) => ({
-      ...f,
-      days: f.days.includes(day) ? f.days.filter((d) => d !== day) : [...f.days, day],
+  const handleAdd = (e) => {
+    e.preventDefault();
+    const start = parseHHMM(form.start), end = parseHHMM(form.end);
+    if (!form.title.trim()) return setError('Give the event a title.');
+    if (!form.days.length) return setError('Pick at least one day.');
+    if (start == null || end == null) return setError('Enter a start and end time.');
+    if (end <= start) return setError('End time must be after the start time.');
+
+    const list = DAYS.filter((d) => form.days.includes(d)).map((day) => ({
+      title: form.title.trim(), type: form.type, day, start, end, color: form.color,
     }));
+    const ids = addEvents(list);
 
-  const to24 = (h, m, ampm) => {
-    let hour = parseInt(h);
-    const min = parseInt(m) || 0;
-    if (isNaN(hour)) return null;
-    if (ampm === 'PM' && hour !== 12) hour += 12;
-    if (ampm === 'AM' && hour === 12) hour = 0;
-    return `${hour}:${String(min).padStart(2, '0')}`;
-  };
-
-  const handleAdd = () => {
-    if (!form.title.trim()) { setError('Please enter a title.'); return; }
-    if (!form.days.length) { setError('Select at least one day.'); return; }
-    const start = to24(form.startHour, form.startMin, form.startAmpm);
-    const end = to24(form.endHour, form.endMin, form.endAmpm);
-    if (!start) { setError('Enter a valid start time.'); return; }
-    if (!end) { setError('Enter a valid end time.'); return; }
-
-    addEvent({
-      title: form.title.trim(),
-      type: form.type,
-      days: form.days,
-      startingTime: start,
-      endingTime: end,
-      color: form.color,
-      isCustomEvent: true,
-    });
-    setForm(EMPTY);
+    const existing = allMeetings(schedule.selected, events);
+    const hits = list.flatMap((ev, i) => collisionsFor(eventMeeting({ ...ev, id: ids[i] }), existing).map((m) => ({ day: ev.day, label: m.label })));
+    if (hits.length) {
+      toast({
+        tone: 'error',
+        message: `“${list[0].title}” overlaps ${[...new Set(hits.map((h) => h.label))].join(', ')}`,
+        detail: `On ${[...new Set(hits.map((h) => DAY_SHORT[h.day]))].join(', ')} — drag it on the calendar to fix.`,
+        duration: 6000,
+      });
+    } else {
+      toast({ tone: 'success', message: `Added “${list[0].title}”`, detail: `${list.map((l) => DAY_SHORT[l.day]).join(', ')} · ${fmtRange(start, end)}` });
+    }
+    setForm({ ...EMPTY_FORM, color: form.color });
     setError('');
+    titleRef.current?.focus();
   };
+
+  const sorted = [...events].sort((a, b) => DAYS.indexOf(a.day) - DAYS.indexOf(b.day) || a.start - b.start);
 
   return (
-    <div className="flex flex-col flex-1 overflow-hidden">
-      {/* Add event form */}
-      <div className="p-3 border-b space-y-3 overflow-y-auto thin-scroll" style={{ borderColor: 'var(--border)' }}>
-        <p className="text-xs font-semibold uppercase tracking-wider" style={{ color: 'var(--text-faint)' }}>
-          Add Event
-        </p>
-
-        {/* Title */}
-        <div>
-          <label className="block text-xs mb-1" style={{ color: 'var(--text-muted)' }}>Title</label>
-          <input
-            type="text"
-            value={form.title}
-            onChange={(e) => set('title', e.target.value)}
-            placeholder="e.g. Piano Club, Work Shift…"
-            className="w-full px-3 py-2 rounded-lg border text-xs outline-none"
-            style={{ background: 'var(--bg-input)', borderColor: 'var(--border)', color: 'var(--text)', fontFamily: 'Figtree, sans-serif' }}
-          />
+    <div className="flex flex-col flex-1 min-h-0">
+      <form className="panel-section space-y-3" onSubmit={handleAdd}>
+        <p className="section-label">New event</p>
+        <input ref={titleRef} className="input" value={form.title} onChange={(e) => set('title', e.target.value)} placeholder="Work shift, club meeting, gym…" aria-label="Event title" />
+        <div className="chips">
+          {EVENT_TYPES.map((t) => (
+            <button type="button" key={t.value} className="chip" data-active={form.type === t.value || undefined} onClick={() => set('type', t.value)}>{t.label}</button>
+          ))}
         </div>
-
-        {/* Type */}
-        <div>
-          <label className="block text-xs mb-1" style={{ color: 'var(--text-muted)' }}>Type</label>
-          <div className="flex flex-wrap gap-1.5">
-            {EVENT_TYPES.map((t) => (
-              <button
-                key={t.value}
-                onClick={() => set('type', t.value)}
-                className="px-2.5 py-1 rounded-full text-xs border transition-all"
-                style={{
-                  borderColor: form.type === t.value ? 'var(--primary)' : 'var(--border)',
-                  background: form.type === t.value ? 'var(--primary)' : 'transparent',
-                  color: form.type === t.value ? 'var(--primary-fg)' : 'var(--text-muted)',
-                  fontWeight: form.type === t.value ? 600 : 400,
-                }}
-              >
-                {t.icon} {t.label}
-              </button>
-            ))}
-          </div>
+        <div className="day-picker">
+          {DAYS.map((d) => (
+            <button type="button" key={d} data-active={form.days.includes(d) || undefined} onClick={() => toggleDay(d)} aria-label={d}>
+              {DAY_SHORT[d].slice(0, 2)}
+            </button>
+          ))}
         </div>
+        <div className="flex items-center gap-2">
+          <input type="time" step={900} className="input" value={form.start} onChange={(e) => set('start', e.target.value)} aria-label="Start time" />
+          <span className="text-xs" style={{ color: 'var(--text-faint)' }}>to</span>
+          <input type="time" step={900} className="input" value={form.end} onChange={(e) => set('end', e.target.value)} aria-label="End time" />
+        </div>
+        <div className="swatches">
+          {EVENT_COLORS.map((c) => (
+            <button type="button" key={c.value} className="swatch" data-active={form.color === c.value} style={{ background: c.value }} onClick={() => set('color', c.value)} aria-label={c.label} title={c.label} />
+          ))}
+        </div>
+        {error && <p className="form-error">{error}</p>}
+        <button type="submit" className="btn-primary w-full">Add event</button>
+        <p className="hint">Tip: drag on the calendar to draw an event. Click one, then {navigator.platform?.includes('Mac') ? '⌘' : 'Ctrl'}+C / V to copy it to another day.</p>
+      </form>
 
-        {/* Days */}
-        <div>
-          <label className="block text-xs mb-1" style={{ color: 'var(--text-muted)' }}>Days</label>
-          <div className="flex gap-1">
-            {ALL_DAYS.map((day) => {
-              const active = form.days.includes(day);
+      <div className="flex-1 overflow-y-auto thin-scroll pb-2">
+        {sorted.length === 0 ? (
+          <Empty title="No events yet" sub="Add clubs, work shifts, study blocks and more." />
+        ) : (
+          <>
+            <p className="result-count">{sorted.length} event block{sorted.length !== 1 ? 's' : ''}</p>
+            {sorted.map((ev) => {
+              const clash = schedule.conflictWith(ev.id);
               return (
-                <button
-                  key={day}
-                  onClick={() => toggleDay(day)}
-                  className="flex-1 py-1.5 rounded-lg text-xs font-semibold border transition-all"
-                  style={{
-                    borderColor: active ? 'var(--primary)' : 'var(--border)',
-                    background: active ? 'var(--primary)' : 'transparent',
-                    color: active ? 'var(--primary-fg)' : 'var(--text-muted)',
-                    fontSize: 10,
-                  }}
-                >
-                  {DAY_SHORT[day].slice(0, 2)}
-                </button>
+                <div key={ev.id} className="event-row" style={{ '--c': ev.color }} data-conflict={clash.length > 0 || undefined}>
+                  <span className="course-card-bar" />
+                  <div className="min-w-0 flex-1">
+                    <p className="course-title">{ev.title}</p>
+                    <p className="course-meta">{DAY_SHORT[ev.day]} · {fmtRange(ev.start, ev.end, { compact: true })}</p>
+                    {clash.length > 0 && <p className="course-conflict">Overlaps {clash.join(', ')}</p>}
+                  </div>
+                  <button className="icon-btn" aria-label={`Delete ${ev.title}`} onClick={() => {
+                    removeEvent(ev.id);
+                    toast({ message: `Deleted “${ev.title}”`, action: { label: 'Undo', onClick: () => restoreEvent(ev) }, duration: 6000 });
+                  }}>×</button>
+                </div>
               );
             })}
-          </div>
-        </div>
-
-        {/* Times */}
-        <div className="grid grid-cols-2 gap-2">
-          <TimeInput label="Start" hour={form.startHour} min={form.startMin} ampm={form.startAmpm}
-            onHour={(v) => set('startHour', v)} onMin={(v) => set('startMin', v)} onAmpm={(v) => set('startAmpm', v)} />
-          <TimeInput label="End" hour={form.endHour} min={form.endMin} ampm={form.endAmpm}
-            onHour={(v) => set('endHour', v)} onMin={(v) => set('endMin', v)} onAmpm={(v) => set('endAmpm', v)} />
-        </div>
-
-        {/* Color */}
-        <div>
-          <label className="block text-xs mb-1.5" style={{ color: 'var(--text-muted)' }}>Color</label>
-          <div className="flex gap-1.5 flex-wrap">
-            {EVENT_COLORS.map((c) => (
-              <button
-                key={c.value}
-                onClick={() => set('color', c.value)}
-                className="w-6 h-6 rounded-full transition-transform"
-                style={{
-                  background: c.value,
-                  outline: form.color === c.value ? `2px solid ${c.value}` : 'none',
-                  outlineOffset: 2,
-                  transform: form.color === c.value ? 'scale(1.2)' : 'scale(1)',
-                }}
-                title={c.label}
-              />
-            ))}
-          </div>
-        </div>
-
-        {error && (
-          <p className="text-xs text-red-500">{error}</p>
-        )}
-
-        <button
-          onClick={handleAdd}
-          className="w-full py-2.5 rounded-lg text-sm font-semibold transition-all"
-          style={{
-            background: 'var(--primary)',
-            color: 'var(--primary-fg)',
-          }}
-          onMouseEnter={(e) => e.currentTarget.style.background = 'var(--primary-hover)'}
-          onMouseLeave={(e) => e.currentTarget.style.background = 'var(--primary)'}
-        >
-          + Add Event
-        </button>
-      </div>
-
-      {/* Events list */}
-      <div className="flex-1 overflow-y-auto thin-scroll">
-        {events.length === 0 ? (
-          <div className="flex flex-col items-center justify-center h-32 gap-2 px-6 text-center">
-            <p className="text-sm font-medium" style={{ color: 'var(--text-muted)' }}>No events yet</p>
-            <p className="text-xs" style={{ color: 'var(--text-faint)' }}>Add clubs, work shifts, study blocks, and more</p>
-          </div>
-        ) : (
-          <div>
-            <div className="px-3 py-2 text-xs" style={{ color: 'var(--text-faint)' }}>
-              {events.length} event{events.length !== 1 ? 's' : ''}
-            </div>
-            {events.map((ev) => (
-              <EventRow key={ev.id} event={ev} onRemove={() => removeEvent(ev.id)} />
-            ))}
-          </div>
+          </>
         )}
       </div>
     </div>
   );
 }
 
-function EventRow({ event, onRemove }) {
-  const typeInfo = EVENT_TYPES.find((t) => t.value === event.type) || EVENT_TYPES[4];
-  const fmt = (t) => {
-    if (!t) return '';
-    const [h, m] = t.split(':').map(Number);
-    const ampm = h >= 12 ? 'PM' : 'AM';
-    const hh = h % 12 || 12;
-    return `${hh}:${String(m).padStart(2, '0')} ${ampm}`;
-  };
-
+// ─── Helpers ─────────────────────────────────────────────────────
+function Empty({ title, sub }) {
   return (
-    <div
-      className="mx-2 my-1 p-3 rounded-xl border flex items-start gap-2.5"
-      style={{ borderColor: 'var(--border)', background: 'var(--bg-card)' }}
-    >
-      <div className="w-1 self-stretch rounded-full shrink-0" style={{ background: event.color }} />
-      <div className="flex-1 min-w-0">
-        <div className="flex items-center gap-1.5 mb-0.5">
-          <span className="text-xs">{typeInfo.icon}</span>
-          <span className="text-xs font-semibold truncate" style={{ color: 'var(--text)' }}>{event.title}</span>
-        </div>
-        <p className="text-xs" style={{ color: 'var(--text-muted)' }}>
-          {event.days.map((d) => DAY_SHORT[d]).join(' / ')}
-        </p>
-        <p className="text-xs" style={{ color: 'var(--text-faint)' }}>
-          {fmt(event.startingTime)} – {fmt(event.endingTime)}
-        </p>
-      </div>
-      <button
-        onClick={onRemove}
-        className="w-6 h-6 rounded-lg flex items-center justify-center shrink-0 transition-colors"
-        style={{ color: 'var(--text-faint)' }}
-        onMouseEnter={(e) => { e.currentTarget.style.background = '#ef444420'; e.currentTarget.style.color = '#ef4444'; }}
-        onMouseLeave={(e) => { e.currentTarget.style.background = 'transparent'; e.currentTarget.style.color = 'var(--text-faint)'; }}
-      >
-        <svg className="w-3.5 h-3.5" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2.5}>
-          <path strokeLinecap="round" strokeLinejoin="round" d="M6 18L18 6M6 6l12 12" />
-        </svg>
-      </button>
-    </div>
-  );
-}
-
-function TimeInput({ label, hour, min, ampm, onHour, onMin, onAmpm }) {
-  const inputStyle = {
-    background: 'var(--bg-input)',
-    borderColor: 'var(--border)',
-    color: 'var(--text)',
-    fontFamily: 'JetBrains Mono, monospace',
-    MozAppearance: 'textfield',
-    WebkitAppearance: 'none',
-  };
-  return (
-    <div>
-      <label className="block text-xs mb-1" style={{ color: 'var(--text-muted)' }}>{label}</label>
-      <div className="flex items-center gap-1">
-        <input
-          type="text"
-          inputMode="numeric"
-          value={hour}
-          onChange={(e) => onHour(e.target.value.replace(/\D/g,'').slice(0,2))}
-          placeholder="HH"
-          maxLength={2}
-          className="w-10 px-1.5 py-2 rounded-lg border text-xs text-center outline-none"
-          style={inputStyle}
-        />
-        <span style={{ color: 'var(--text-faint)', fontSize: 14, fontWeight: 600 }}>:</span>
-        <input
-          type="text"
-          inputMode="numeric"
-          value={min}
-          onChange={(e) => onMin(e.target.value.replace(/\D/g,'').slice(0,2))}
-          placeholder="MM"
-          maxLength={2}
-          className="w-10 px-1.5 py-2 rounded-lg border text-xs text-center outline-none"
-          style={inputStyle}
-        />
-        <select
-          value={ampm}
-          onChange={(e) => onAmpm(e.target.value)}
-          className="flex-1 px-1 py-2 rounded-lg border text-xs outline-none"
-          style={{ background: 'var(--bg-input)', borderColor: 'var(--border)', color: 'var(--text)' }}
-        >
-          <option>AM</option>
-          <option>PM</option>
-        </select>
-      </div>
-    </div>
-  );
-}
-
-// ─── Shared helpers ──────────────────────────────────────────────
-function TopTab({ active, onClick, children }) {
-  return (
-    <button
-      onClick={onClick}
-      className="flex-1 flex items-center justify-center gap-2 py-3.5 text-xs font-semibold border-b-2 transition-colors"
-      style={{
-        borderColor: active ? 'var(--primary)' : 'transparent',
-        color: active ? 'var(--primary)' : 'var(--text-muted)',
-        background: 'transparent',
-      }}
-    >
-      {children}
-    </button>
-  );
-}
-
-function SubTab({ active, onClick, children }) {
-  return (
-    <button
-      onClick={onClick}
-      className="flex-1 flex items-center justify-center gap-1 py-2.5 text-xs font-medium border-b-2 transition-colors"
-      style={{
-        borderColor: active ? 'var(--accent)' : 'transparent',
-        color: active ? 'var(--text)' : 'var(--text-muted)',
-        background: active ? 'var(--bg-hover)' : 'transparent',
-      }}
-    >
-      {children}
-    </button>
-  );
-}
-
-function FilterSelect({ children, value, onChange }) {
-  return (
-    <select
-      value={value}
-      onChange={onChange}
-      className="w-full px-2 py-1.5 rounded-lg border text-xs outline-none"
-      style={{ background: 'var(--bg-input)', borderColor: 'var(--border)', color: 'var(--text)', fontFamily: 'Figtree, sans-serif' }}
-    >
-      {children}
-    </select>
-  );
-}
-
-function EmptySearch() {
-  return (
-    <div className="flex flex-col items-center justify-center h-48 gap-3 px-6 text-center">
-      <div className="w-10 h-10 rounded-xl flex items-center justify-center" style={{ background: 'var(--bg-hover)' }}>
-        <svg className="w-5 h-5" style={{ color: 'var(--text-faint)' }} fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={1.5}>
-          <path strokeLinecap="round" strokeLinejoin="round" d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z" />
-        </svg>
-      </div>
-      <div>
-        <p className="text-sm font-medium" style={{ color: 'var(--text-muted)' }}>Search for courses</p>
-        <p className="text-xs mt-1" style={{ color: 'var(--text-faint)' }}>Try a subject code, title, CRN, or instructor name</p>
-      </div>
-    </div>
-  );
-}
-
-function NoResults() {
-  return (
-    <div className="flex flex-col items-center justify-center h-48 gap-2 px-6 text-center">
-      <p className="text-sm font-medium" style={{ color: 'var(--text-muted)' }}>No results found</p>
-      <p className="text-xs" style={{ color: 'var(--text-faint)' }}>Try a different search or adjust your filters</p>
+    <div className="empty">
+      <p className="empty-title">{title}</p>
+      <p className="empty-sub">{sub}</p>
     </div>
   );
 }
@@ -623,9 +336,7 @@ function NoResults() {
 function LoadingState() {
   return (
     <div className="p-3 space-y-2">
-      {[...Array(5)].map((_, i) => (
-        <div key={i} className="h-20 rounded-lg animate-pulse" style={{ background: 'var(--bg-hover)', animationDelay: `${i * 0.05}s` }} />
-      ))}
+      {[...Array(5)].map((_, i) => <div key={i} className="skeleton" style={{ animationDelay: `${i * 0.05}s` }} />)}
     </div>
   );
 }
