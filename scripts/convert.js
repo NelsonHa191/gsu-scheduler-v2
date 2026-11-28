@@ -1,14 +1,17 @@
 // scripts/convert.js
 // Usage: node scripts/convert.js <path/to/file.csv> [--semester "Fall 2023"]
-// Output: public/data/<semester-id>.json + updates public/data/semesters.json
+// Output: data/raw/<semester-id>.raw.json (untouched) → public/data/<semester-id>.json (clean)
+//         + updates public/data/semesters.json
 
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
+import { cleanSemester } from './clean.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DATA_DIR = path.join(__dirname, '..', 'public', 'data');
 const SEMESTERS_FILE = path.join(DATA_DIR, 'semesters.json');
+const RAW_DIR = path.join(__dirname, '..', 'data', 'raw');
 
 // ─── Args ──────────────────────────────────────────────────────
 const args = process.argv.slice(2);
@@ -71,59 +74,22 @@ function parseCSV(text) {
 }
 
 const VALID_LEVELS = ['Bachelor', 'Associates', 'Graduates', 'Law'];
-const clean = (val, fallback = null) =>
-  !val || val === 'N/A' || val === 'None' || val === 'Not Applicable' || val === 'NA'
-    ? fallback : val;
 
 // ─── Run ───────────────────────────────────────────────────────
-fs.mkdirSync(DATA_DIR, { recursive: true });
-
 const label = semesterLabel || inferSemester(csvPath);
 const id = toId(label);
-const outputFile = path.join(DATA_DIR, `${id}.json`);
 
 console.log(`📚 Semester: ${label}`);
 console.log(`📄 Reading:  ${csvPath}`);
 
-const csv = fs.readFileSync(csvPath, 'utf8');
-const rows = parseCSV(csv);
+const rows = parseCSV(fs.readFileSync(csvPath, 'utf8')).filter(
+  (r) => r.id && VALID_LEVELS.includes(r.level)
+);
 
-const courses = rows
-  .filter((r) => r.id && VALID_LEVELS.includes(r.level))
-  .map((r) => ({
-    id: r.id,
-    subject: r.subject,
-    courseNumber: r.courseNumber,
-    code: `${r.subject} ${r.courseNumber}`,
-    hours: parseInt(r.hours) || 0,
-    title: r.title,
-    instructor: clean(r.primaryInstructor),
-    building: clean(r.building),
-    room: clean(r.room),
-    campus: r.campus,
-    days: !r.days || r.days === 'None'
-      ? [] : r.days.split(',').map((d) => d.trim()).filter(Boolean),
-    time: clean(r.time, 'TBA'),
-    startingTime: clean(r.startingTime, 'TBA'),
-    endingTime: clean(r.endingTime, 'TBA'),
-    classType: r.classType,
-    stability: r.stability,
-    level: r.level,
-    hasLab: !!(r.labDay && r.labDay !== 'N/A'),
-    lab: r.labDay && r.labDay !== 'N/A'
-      ? {
-          day: r.labDay,
-          time: clean(r.labTime, 'TBA'),
-          building: clean(r.labBuilding),
-          room: clean(r.labRoom),
-          startingTime: clean(r.labStartingTime, 'TBA'),
-          endingTime: clean(r.labEndingTime, 'TBA'),
-        }
-      : null,
-  }));
-
-fs.writeFileSync(outputFile, JSON.stringify(courses));
-console.log(`✓ Wrote ${courses.length} courses → ${outputFile}`);
+// Keep the untouched rows in data/raw (not shipped), then build the clean app file from them.
+fs.mkdirSync(RAW_DIR, { recursive: true });
+fs.writeFileSync(path.join(RAW_DIR, `${id}.raw.json`), JSON.stringify(rows));
+cleanSemester(id);
 
 // ─── Update semesters.json ─────────────────────────────────────
 let semesters = [];

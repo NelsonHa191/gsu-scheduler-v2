@@ -12,6 +12,8 @@ A course schedule builder for Georgia State University students. Search 10,000+ 
 - 📆 **iCal export** — import directly into Google Calendar, Apple Calendar, or Outlook
 - 💾 **Auto-saved** — your schedule persists in localStorage between sessions
 - 🌙 **System theme** — follows your OS dark/light preference
+- ✋ **Personal events** — drag (across days), resize from either edge, ⌘/Ctrl+C / V to copy to another day, arrow keys to nudge
+- 🗺️ **Walking map (beta)** — Atlanta campus route for any day, with tight transitions flagged
 
 ## Tech Stack
 
@@ -29,11 +31,20 @@ A course schedule builder for Georgia State University students. Search 10,000+ 
 npm install
 ```
 
-### 2. Convert course data (already done — skip if `public/data/courses.json` exists)
+### 2. Course data (already included)
+
+`public/data/spring-2023.json` is generated — don't edit it by hand.
 
 ```bash
-node scripts/convert.js path/to/gsuclasses.csv
+npm run clean-data            # data/raw/*.raw.json → public/data/*.json (normalizes campus, mode, times, titles, buildings)
+npm run convert -- file.csv   # new scrape: CSV → data/raw → public/data, and registers the semester
+npm run build-walking         # re-fetch campus walking routes (only needed if buildings change)
+npm test                      # unit tests (vitest)
 ```
+
+Campus building coordinates live in `scripts/data/atlanta-buildings.json` (from OpenStreetMap). `build-walking`
+precomputes walking time, distance and route lines for every building pair into `public/data/atlanta-walk.json`,
+so the app never calls a routing API at runtime.
 
 ### 3. Run dev server
 

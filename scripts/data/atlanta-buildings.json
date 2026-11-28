@@ -1,0 +1,32 @@
+{
+  "_note": "GSU Atlanta campus buildings. id must match buildingId produced by scripts/lib/normalize.js. Coordinates are OpenStreetMap building centroids (© OpenStreetMap contributors, ODbL). Fix any by hand, then run: npm run build-walking",
+  "buildings": [
+    { "id": "classroom-south",              "name": "Classroom South",              "short": "Classroom South",  "lat": 33.75264, "lng": -84.38751, "address": "38 Peachtree Center Ave SE" },
+    { "id": "aderhold-learning-center",     "name": "Aderhold Learning Center",     "short": "Aderhold",         "lat": 33.75636, "lng": -84.38916, "address": "60 Luckie St NW" },
+    { "id": "standard-building",            "name": "Standard Building",            "short": "Standard",         "lat": 33.75715, "lng": -84.38972, "address": "91 Fairlie St NW" },
+    { "id": "langdale-hall",                "name": "Langdale Hall",                "short": "Langdale",         "lat": 33.75322, "lng": -84.38716, "address": "38 Peachtree Center Ave SE" },
+    { "id": "petit-science-center",         "name": "Petit Science Center",         "short": "Petit",            "lat": 33.75084, "lng": -84.38548, "address": "100 Piedmont Ave SE" },
+    { "id": "arts-and-humanities",          "name": "Arts & Humanities",            "short": "Arts & Humanities","lat": 33.75387, "lng": -84.38648, "address": "10 Peachtree Center Ave SE" },
+    { "id": "rialto-ctr-for-the-perf-arts", "name": "Rialto Center for the Arts",   "short": "Rialto",           "lat": 33.75680, "lng": -84.38950, "address": "80 Forsyth St NW" },
+    { "id": "college-of-education",         "name": "College of Education",         "short": "Education",        "lat": 33.75353, "lng": -84.38897, "address": "30 Pryor St SW" },
+    { "id": "sparks-hall",                  "name": "Sparks Hall",                  "short": "Sparks",           "lat": 33.75341, "lng": -84.38596, "address": "33 Gilmer St SE" },
+    { "id": "urban-life-building",          "name": "Urban Life Building",          "short": "Urban Life",       "lat": 33.75221, "lng": -84.38537, "address": "140 Decatur St SE" },
+    { "id": "natural-science-center",       "name": "Natural Science Center",       "short": "Natural Science",  "lat": 33.75377, "lng": -84.38809, "address": "50 Decatur St SE" },
+    { "id": "55-park-place-building",       "name": "55 Park Place",                "short": "55 Park Pl",       "lat": 33.75596, "lng": -84.38720, "address": "55 Park Pl NE" },
+    { "id": "humanities-law-building",      "name": "Humanities-Law Building",      "short": "Humanities-Law",   "lat": 33.75677, "lng": -84.38724, "address": "85 Park Pl NE" },
+    { "id": "25-park-place",                "name": "25 Park Place",                "short": "25 Park Pl",       "lat": 33.75522, "lng": -84.38777, "address": "25 Park Pl NE" },
+    { "id": "cmii-annex-25-park-place",     "name": "CMII Annex (25 Park Place)",   "short": "CMII Annex",       "lat": 33.75477, "lng": -84.38723, "address": "25 Park Pl NE" },
+    { "id": "haas-howell-building",         "name": "Haas-Howell Building",         "short": "Haas-Howell",      "lat": 33.75662, "lng": -84.38976, "address": "75 Poplar St NW" },
+    { "id": "100-auburn-avenue-bldg",       "name": "100 Auburn Avenue",            "short": "100 Auburn",       "lat": 33.75587, "lng": -84.38357, "address": "100 Auburn Ave NE" },
+    { "id": "sports-arena",                 "name": "Sports Arena",                 "short": "Sports Arena",     "lat": 33.75163, "lng": -84.38636, "address": "125 Decatur St SE" },
+    { "id": "one-park-place",               "name": "One Park Place",               "short": "One Park Pl",      "lat": 33.75422, "lng": -84.38899, "address": "1 Park Pl" },
+    { "id": "246-edgewood",                 "name": "246 Edgewood",                 "short": "246 Edgewood",     "lat": 33.75468, "lng": -84.37963, "address": "246 Edgewood Ave NE" },
+    { "id": "courtland-north-building",     "name": "Courtland North",              "short": "Courtland N",      "lat": 33.75188, "lng": -84.38677, "address": "110 Courtland St SE" },
+    { "id": "library-south",                "name": "Library South",                "short": "Library S",        "lat": 33.75227, "lng": -84.38702, "address": "100 Decatur St SE" },
+    { "id": "j-mack-robinson-college",      "name": "J. Mack Robinson College of Business", "short": "Robinson", "lat": 33.75506, "lng": -84.38996, "address": "35 Broad St NW" },
+    { "id": "student-center-west",          "name": "Student Center West",          "short": "Student Ctr W",    "lat": 33.75248, "lng": -84.38599, "address": "44 Courtland St SE" },
+    { "id": "science-annex",                "name": "Science Annex",                "short": "Science Annex",    "lat": 33.75372, "lng": -84.38746, "address": "29 Peachtree Center Ave SE" },
+    { "id": "university-commons",           "name": "University Commons",           "short": "Univ Commons",     "lat": 33.75778, "lng": -84.38124, "address": "141 Piedmont Ave NE" },
+    { "id": "dahlberg-hall",                "name": "Dahlberg Hall",                "short": "Dahlberg",         "lat": 33.75371, "lng": -84.38461, "address": "30 Courtland St SE" }
+  ]
+}
